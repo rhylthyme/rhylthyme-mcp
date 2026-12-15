@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://www.rhylthyme.com/static/schema/program_schema_0.2.0-alpha.json",
   "$comment": "W3C Time Ontology (OWL-Time) alignment: https://www.w3.org/TR/owl-time/ — namespace prefix time: = http://www.w3.org/2006/time#",
   "title": "Real-Time Program Schema",
   "description": "A schema for describing real-time schedules with tracks, steps, and resource constraints",
@@ -24,6 +25,10 @@
     }
   ],
   "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "URL of the program schema this file was written for, so editors and validators can find it: https://www.rhylthyme.com/static/schema/program_schema_<version>.json (this file's $id). The URL's version, not schemaVersion, picks the schema when both are present."
+    },
     "schemaVersion": {
       "type": "string",
       "description": "Version of the Rhylthyme schema this program conforms to (e.g., '0.1.0')",
