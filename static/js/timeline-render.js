@@ -1,5 +1,5 @@
 /*!
- * Rhylthyme timeline-render v2.0.0-beta.8
+ * Rhylthyme timeline-render v2.0.0-beta.10
  * (c) 2026 Rhylthyme contributors. Released under the Apache License 2.0.
  * Source: https://github.com/rhylthyme/rhylthyme-timeline
  *
@@ -773,6 +773,126 @@
     return links;
   }
 
+  // Geometry of a dependency edge: one cubic Bezier, returned as its four
+  // points [x0, y0, c1x, c1y, c2x, c2y, x3, y3]. (x1, y1) is the anchor on
+  // the source bar (its end) and (x2, y2) the start of the dependent bar,
+  // both on bar centre lines; h is the row height and half the distance
+  // from a bar's centre line to the edge the backward route leaves or
+  // enters by. inset pulls the end left of x2 (room for an arrowhead or a
+  // barrier's convergence point); toCentre ends the backward route on
+  // the centre line at x2 - inset instead of on the target's edge at x2.
+  // Every edge curves along its whole length:
+  //   forward (dx >= 0): an S that leaves the source bar's end to the
+  //     right and arrives at the target's start from the left, both
+  //     tangents horizontal on the bars' centre lines, control reach
+  //     max(0.6 * dx, clamp(|dy|, 40, 120)): 0.6 of a long run (never
+  //     capped, so a long edge has no straight middle), and enough on a
+  //     short or vertical hop that it still leaves and arrives level, its
+  //     middle swinging past both ends by about 0.3 of the reach;
+  //   backward (dx < 0, a step that starts before its reference ends): no
+  //     S, which would have to run back along the source row through its
+  //     bars. It leaves the bar's bottom/top edge and enters the target's
+  //     top/bottom edge through the gap between them, the only free
+  //     corridor between adjacent rows (y stays monotone: no loop, no
+  //     overshoot). Just behind dx = 0 it is a curl: vertical control reach
+  //     k = gap/2 + min(gap, h/2)/4, the departure's control point pushed
+  //     left by a bow min(0.6h, max(10, gap/2)), the arrival's straight
+  //     above (below) the target start, so the arrowhead points down (up)
+  //     into it. Over the first 80px of |dx| (s = min(1, -dx/80)) that
+  //     blends into an arc bowing away from the chord: the departure's
+  //     control point also reaches 0.5 * |dx| left at 0.15 of the gap, the
+  //     arrival's sits 0.85 of the gap above (below) the target start, so
+  //     the edge runs under the source bar, then drops into the target,
+  //     about 0.45 of the gap off the chord however long it is.
+  //   same row (only an in-flight gate can be): an arch over the bars.
+  // xMin and xMax (optional) are the plot's left and right edges. An S
+  // swings right past its start (the departure handle's doing) and left
+  // past its end (the arrival handle's), each by up to 0.29 of the reach,
+  // so each edge cuts only the handle that swings toward it. Near xMax the
+  // departure is cut just enough that the curve stays inside (never below
+  // 10px) and the arrival keeps its level run into the arrowhead. Near
+  // xMin the arrival is cut, but never below 30px: a target starting
+  // within a few pixels of the plot's start can only be reached level
+  // from the left by dipping left of it, and a shorter arrival would turn
+  // the arrowhead off its stroke, so there the curve may dip up to ~5px
+  // into the gap before the track labels. The backward route's departure
+  // control stops at xMin. _sReach works the handles out. Without bounds
+  // nothing changes.
+  // The web player's crossTrackDepPath (rhylthyme-server web_visualizer.py,
+  // player/template.html here) is this function with half = max(4, h/2 - 5).
+  // The handles [departure, arrival] of a forward S from x1 to xe, each
+  // `want` unless the curve would leave [xMin, xMax] (each optional).
+  // Along the curve x(t) = x1 + d * v(t) + r1 * a(t) - r2 * b(t), with
+  // d = xe - x1, v = 3t^2 - 2t^3, a = 3t(1-t)^2 and b = 3t^2(1-t): a longer
+  // departure handle r1 moves every point right, a longer arrival handle
+  // r2 every point left, so each sampled t bounds r1 by xMax and r2 by
+  // xMin linearly (floors 10px and 30px). When both bind (a very narrow
+  // plot) a few alternating rounds settle them. A run whose own ends lie
+  // outside the limits keeps its ends as the limits.
+  function _sReach(x1, xe, want, xMin, xMax) {
+    var hasMin = typeof xMin === 'number' && isFinite(xMin);
+    var hasMax = typeof xMax === 'number' && isFinite(xMax);
+    if (!hasMin && !hasMax) return [want, want];
+    var d = xe - x1, floor1 = Math.min(want, 10), floor2 = Math.min(want, 30);
+    var hi = hasMax ? Math.max(xMax, x1, xe) : Infinity;
+    var lo = hasMin ? Math.min(xMin, x1, xe) : -Infinity;
+    var r1 = want, r2 = want;
+    for (var round = 0; round < 4; round++) {
+      var c1 = want, c2 = want, i, t, a, b, v;
+      for (i = 1; i < 128; i++) {
+        t = i / 128; a = 3 * t * (1 - t) * (1 - t); b = 3 * t * t * (1 - t); v = t * t * (3 - 2 * t);
+        c1 = Math.min(c1, (hi - x1 - d * v + r2 * b) / a);
+      }
+      r1 = Math.max(floor1, c1);
+      for (i = 1; i < 128; i++) {
+        t = i / 128; a = 3 * t * (1 - t) * (1 - t); b = 3 * t * t * (1 - t); v = t * t * (3 - 2 * t);
+        c2 = Math.min(c2, (x1 + d * v + r1 * a - lo) / b);
+      }
+      r2 = Math.max(floor2, c2);
+      if (!hasMin || !hasMax) break;
+    }
+    return [r1, r2];
+  }
+
+  function _depEdgeCurve(x1, y1, x2, y2, h, half, inset, toCentre, xMin, xMax) {
+    var dx = x2 - x1;
+    inset = inset || 0;
+    if (Math.abs(y2 - y1) < 1) {
+      var xs = x2 - inset, top = y1 - half;
+      var lift = Math.max(12, Math.min(h, Math.abs(xs - x1) * 0.2));
+      var sx = (xs - x1) * 0.25;
+      return [x1, top, x1 + sx, top - lift, xs - sx, top - lift, xs, top];
+    }
+    if (dx >= 0) {
+      var xe = x2 - inset;
+      var r = _sReach(x1, xe, Math.max(0.6 * (xe - x1), Math.min(120, Math.max(40, Math.abs(y2 - y1)))), xMin, xMax);
+      return [x1, y1, x1 + r[0], y1, xe - r[1], y2, xe, y2];
+    }
+    var dir = y2 > y1 ? 1 : -1;
+    var xb = toCentre ? x2 - inset : x2;
+    var ya = y1 + dir * half, yb = toCentre ? y2 : y2 - dir * half;
+    var gap = Math.abs(yb - ya), k = gap / 2 + Math.min(gap, h / 2) / 4;
+    var bow = Math.min(0.6 * h, Math.max(10, gap / 2)) * Math.min(1, Math.max(0.5, 1 - dx / 80));
+    var back = Math.max(0, -dx), s = Math.min(1, back / 80);
+    var k1 = k * (1 - s) + 0.15 * gap * s, k2 = k * (1 - s) + 0.85 * gap * s;
+    // Only the departure bows sideways: the curve arrives straight down
+    // (up) into the target, so the arrowhead (orient="auto") points into
+    // its start. A bowed arrival hooks back in its last few pixels, and
+    // Chrome then turns the arrowhead sideways or backwards.
+    // The departure's control point is the only one that can lie left of
+    // the plot (the others are at x1 and xb, both on it): stop it at xMin.
+    var cx = x1 - bow - 0.5 * back;
+    if (typeof xMin === 'number' && isFinite(xMin)) cx = Math.max(cx, Math.min(xMin, xb, x1));
+    return [x1, ya, cx, ya + dir * k1, xb, yb - dir * k2, xb, yb];
+  }
+
+  function curvePath(c) {
+    return 'M' + c[0].toFixed(1) + ',' + c[1].toFixed(1)
+      + ' C' + c[2].toFixed(1) + ',' + c[3].toFixed(1)
+      + ' ' + c[4].toFixed(1) + ',' + c[5].toFixed(1)
+      + ' ' + c[6].toFixed(1) + ',' + c[7].toFixed(1);
+  }
+
   // Fill instanceOf / instanceIndex from _trackInstanceLinks(program) on
   // plan entries ({ stepId, instanceOf, instanceIndex }) that have none.
   function _linkTrackInstances(program, entries) {
@@ -923,6 +1043,16 @@
   }
 
   // Dark ink on light bars, white on dark ones (WCAG relative luminance).
+  // The legend's dependency key, about 14 x 10 around (0, 0): the S a
+  // dependency edge draws, leaving level at the top left and arriving level
+  // at the bottom right into a small arrowhead of its own. dash makes it the
+  // negative-offset or in-flight key.
+  function depKeyGlyph(color, width, dash) {
+    return '<path d="M0,-4 C5.5,-4 3.5,3 9.5,3" fill="none" stroke="' + color + '" stroke-width="' + width + '"'
+      + (dash ? ' stroke-dasharray="' + dash + '"' : '') + '/>'
+      + '<path d="M8.5,0.5 L13,3 L8.5,5.5 z" fill="' + color + '"/>';
+  }
+
   function inkOn(hex) {
     var m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
     if (!m) return '#ffffff';
@@ -1175,6 +1305,8 @@
     H = Math.round(H);
 
     function xOf(t) { return PAD_LEFT + (t / globalEnd) * BAR_W; }
+    // The plot's edges: a dependency's S-curve stays between them.
+    var PLOT_X0 = PAD_LEFT, PLOT_X1 = PAD_LEFT + BAR_W;
     function rowY(ti) { return H_HEADER + ti * H_TRACK; }
     function barTop(ti) { return rowY(ti) + 7; }
     function barMid(ti) { return barTop(ti) + BAR_H / 2; }
@@ -1497,11 +1629,7 @@
               var limitLabel = (leaf.task || leaf.instanceOf || tr.stepId) + ' \u2264 ' + tr.inFlightLimit;
               var ix1 = xOf(ref.end), ix2 = xOf(tim.start);
               var iy1 = barMid(rowOfTrack[refTrack]), iy2 = barMid(ti);
-              var ireach = Math.max(24, Math.min(110, Math.abs(ix2 - ix1) * 0.6));
-              var ipath = 'M' + ix1.toFixed(1) + ',' + iy1.toFixed(1)
-                + ' C' + (ix1 + ireach).toFixed(1) + ',' + iy1.toFixed(1)
-                + ' ' + (ix2 - 3 - ireach).toFixed(1) + ',' + iy2.toFixed(1)
-                + ' ' + (ix2 - 3).toFixed(1) + ',' + iy2.toFixed(1);
+              var ipath = curvePath(_depEdgeCurve(ix1, iy1, ix2, iy2, H_TRACK, BAR_H / 2 + 1, 3, false, PLOT_X0, PLOT_X1));
               inflightCount++;
               parts.push('<g class="rt-inflight" data-inflight-of="' + esc(tr.inFlightOf)
                 + '" data-limit="' + esc(tr.inFlightLimit) + '" data-from="' + esc(tr.stepId)
@@ -1518,36 +1646,16 @@
             var neg = parseSeconds(tr.offsetSeconds) < 0;
             var xFrom = xOf(fromT), xTo = xOf(tim.start);
             var yFrom = barMid(rowOfTrack[refTrack]), yTo = barMid(ti);
-            // Leave the referenced bar at its anchor edge, arrive at the left
-            // edge of the dependent bar, as a smooth S-curve (cubic Bezier)
-            // in the style of the web player. The horizontal reach of the
-            // control points grows with the distance so short hops stay
-            // tight and long ones sweep. Fan-in lines of a barrier stop at
-            // a common point left of the bar; one arrowhead + bar glyph is
-            // drawn there afterwards instead of N arrowheads.
-            var dx = xTo - xFrom;
-            var xEnd = barrier ? xTo - BARRIER_GAP : xTo - 3;
-            var path;
-            if (dx >= 40) {
-              // Forward hop: leave to the right, arrive from the left.
-              var reach = Math.max(28, Math.min(120, dx * 0.6));
-              path = 'M' + xFrom.toFixed(1) + ',' + yFrom.toFixed(1)
-                + ' C' + (xFrom + reach).toFixed(1) + ',' + yFrom.toFixed(1)
-                + ' ' + (xEnd - reach).toFixed(1) + ',' + yTo.toFixed(1)
-                + ' ' + xEnd.toFixed(1) + ',' + yTo.toFixed(1);
-            } else {
-              // Near-vertical or backward hop (a negative offset): leave the
-              // bar's bottom or top edge and drop into the target's edge
-              // (or into the barrier's convergence point).
-              var dir = yTo > yFrom ? 1 : -1;
-              var y0 = yFrom + dir * (BAR_H / 2 + 1), y1 = barrier ? yTo : yTo - dir * (BAR_H / 2 + 1);
-              var xArr = barrier ? xEnd : xTo;
-              var reachY = Math.max(12, Math.abs(y1 - y0) * 0.5);
-              path = 'M' + xFrom.toFixed(1) + ',' + y0.toFixed(1)
-                + ' C' + xFrom.toFixed(1) + ',' + (y0 + dir * reachY).toFixed(1)
-                + ' ' + xArr.toFixed(1) + ',' + (y1 - dir * reachY).toFixed(1)
-                + ' ' + xArr.toFixed(1) + ',' + y1.toFixed(1);
-            }
+            // Leave the referenced bar at its anchor, arrive at the start of
+            // the dependent bar, as one cubic Bezier in the style of the web
+            // player (_depEdgeCurve: a forward hop is an S-curve whose reach
+            // grows with the distance; a near-vertical or backward hop, a
+            // negative offset, drops from the bar's bottom or top edge into
+            // the target's edge as a gentle bow). Fan-in lines of a barrier
+            // stop at a common point left of the bar; one arrowhead + bar
+            // glyph is drawn there afterwards instead of N arrowheads.
+            var path = curvePath(_depEdgeCurve(xFrom, yFrom, xTo, yTo, H_TRACK, BAR_H / 2 + 1,
+              barrier ? BARRIER_GAP : 3, barrier, PLOT_X0, PLOT_X1));
             arrowCount++;
             converging++;
             parts.push('<path class="rt-edge' + (barrier ? ' rt-fanin' : '') + '" d="' + path + '" fill="none" stroke="' + C.arrow + '" stroke-width="' + AW + '" stroke-linecap="round"'
@@ -1593,8 +1701,8 @@
         parts.push('<text x="' + (x + 20) + '" y="' + (ly + 4) + '" font-size="10" fill="#4b5563">' + esc(label) + '</text>');
         return x + 20 + label.length * 5.2 + 16;
       }
-      lx = key(lx, function (x, y) { return '<path d="M' + x + ',' + (y + 4) + ' C' + (x + 8) + ',' + (y + 4) + ' ' + (x + 6) + ',' + (y - 4) + ' ' + (x + 14) + ',' + (y - 4) + '" fill="none" stroke="#6b7280" stroke-width="1.5" marker-end="url(#rt-arrow)"/>'; }, 'dependency');
-      lx = key(lx, function (x, y) { return '<path d="M' + x + ',' + (y + 4) + ' C' + (x + 8) + ',' + (y + 4) + ' ' + (x + 6) + ',' + (y - 4) + ' ' + (x + 14) + ',' + (y - 4) + '" fill="none" stroke="#6b7280" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#rt-arrow)"/>'; }, 'negative offset');
+      lx = key(lx, function (x, y) { return '<g transform="translate(' + x + ',' + y + ')">' + depKeyGlyph('#6b7280', 1.5, null) + '</g>'; }, 'dependency');
+      lx = key(lx, function (x, y) { return '<g transform="translate(' + x + ',' + y + ')">' + depKeyGlyph('#6b7280', 1.5, '5,4') + '</g>'; }, 'negative offset');
       lx = key(lx, function (x, y) { return '<rect x="' + x + '" y="' + (y - 6) + '" width="14" height="12" fill="#9ca3af" stroke="#111827" stroke-width="1.2" stroke-dasharray="4,2" rx="2"/>'; }, 'indefinite');
       lx = key(lx, function (x, y) { return '<rect x="' + x + '" y="' + (y - 6) + '" width="7" height="12" fill="#9ca3af" rx="2"/><rect x="' + (x + 7) + '" y="' + (y - 6) + '" width="7" height="12" fill="#9ca3af" opacity="0.3" rx="2"/>'; }, 'variable');
       lx = key(lx, function (x, y) { return '<path d="M' + x + ',' + (y - 6) + ' l9,6 l-9,6 z" fill="#ffffff" stroke="#111827" stroke-width="1"/>'; }, 'manual');
@@ -1602,7 +1710,7 @@
         lx = key(lx, function (x, y) { return '<path d="M' + x + ',' + (y - 5) + ' L' + (x + 7) + ',' + y + ' M' + x + ',' + (y + 5) + ' L' + (x + 7) + ',' + y + ' M' + (x + 7) + ',' + y + ' L' + (x + 14) + ',' + y + '" fill="none" stroke="#6b7280" stroke-width="1.5" marker-end="url(#rt-arrow)"/><line x1="' + (x + 9) + '" y1="' + (y - 6) + '" x2="' + (x + 9) + '" y2="' + (y + 6) + '" stroke="#374151" stroke-width="2.5"/>'; }, 'barrier (all instances)');
       }
       if (arrows && inflightCount > 0) {
-        lx = key(lx, function (x, y) { return '<path d="M' + x + ',' + (y + 4) + ' C' + (x + 8) + ',' + (y + 4) + ' ' + (x + 6) + ',' + (y - 4) + ' ' + (x + 14) + ',' + (y - 4) + '" fill="none" stroke="#6b7280" stroke-width="1.5" stroke-dasharray="1.5,3" marker-end="url(#rt-arrow)"/>'; }, 'in-flight limit');
+        lx = key(lx, function (x, y) { return '<g transform="translate(' + x + ',' + y + ')">' + depKeyGlyph('#6b7280', 1.5, '1.5,3') + '</g>'; }, 'in-flight limit');
       }
       if (baseline) {
         lx = key(lx, function (x, y) { return '<rect x="' + x + '" y="' + (y - 3) + '" width="14" height="7" fill="#9ca3af" opacity="0.35" stroke="#9ca3af" stroke-width="1" stroke-dasharray="3,2" rx="2"/>'; }, 'planned');
@@ -1637,10 +1745,7 @@
         ['dependency', 'negative-offset', 'indefinite', 'variable', 'manual', 'barrier', 'barrier-any', 'in-flight'],
         baseline ? ['planned', 'late', 'early', 'on-time'] : []);
       var grey = '#9ca3af', ink2 = classic ? '#111827' : look.axis;
-      var curve = function (dash) {
-        return '<path d="M0,4 C8,4 6,-4 14,-4" fill="none" stroke="' + C.arrow + '" stroke-width="' + AW + '"'
-          + (dash ? ' stroke-dasharray="' + dash + '"' : '') + ' marker-end="url(#rt-arrow)"/>';
-      };
+      var curve = function (dash) { return depKeyGlyph(C.arrow, AW, dash); };
       var swatch = function (fill) { return '<rect x="0" y="-6" width="14" height="12" fill="' + fill + '" rx="2"/>'; };
       var barrierGlyph = function (any) {
         return '<path d="M0,-5 L7,0 M0,5 L7,0 M7,0 L14,0" fill="none" stroke="' + C.arrow + '" stroke-width="' + AW + '" marker-end="url(#rt-arrow)"/>'
@@ -1742,7 +1847,7 @@
   }
 
   return {
-    version: '2.0.0-beta.8',
+    version: '2.0.0-beta.10',
     // Program schema versions this engine understands; bumped in step
     // with the package's minor version when new trigger/duration forms
     // are added.
@@ -1763,6 +1868,8 @@
     parseSeconds: parseSeconds,
     stepDurationSeconds: stepDurationSeconds,
     instrumentEstimate: instrumentEstimate,
-    _linkTrackInstances: _linkTrackInstances
+    _linkTrackInstances: _linkTrackInstances,
+    _depEdgeCurve: _depEdgeCurve,
+    _sReach: _sReach
   };
 }));

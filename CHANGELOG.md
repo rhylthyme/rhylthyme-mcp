@@ -7,6 +7,7 @@
 - `tools/list` cut from about 9,300 to about 3,600 model-facing tokens; long descriptions moved to the `rhylthyme://guide/tools` resource
 - `python/`: the `rhylthyme-mcp` PyPI package is now a stdio bridge to the hosted server (0.1.1; 0.1.2 corrects its license metadata)
 - Claude plugin marketplace (`.claude-plugin/marketplace.json`, `plugins/rhylthyme/`)
+- `static/js/timeline-render.js` synced to `@rhylthyme/timeline` 2.0.0-beta.10 (from 2.0.0-beta.8): every forward dependency arrow is an S, level at both ends, and stays inside the plot near its edges; backward and in-flight arrows curve instead of drawing straight lines
 
 ## v1.3.0 (2026-09-09)
 
