@@ -114,6 +114,34 @@ test("the gate challenges only account calls that carry no credential", () => {
   assert.match(expired.headers["WWW-Authenticate"], /error="invalid_token"/);
 });
 
+// ChatGPT shows its Connect button only for a tool *result* carrying
+// _meta["mcp/www_authenticate"] with error and error_description
+// (developers.openai.com/plugins/build/auth, "Triggering authentication UI").
+test("ChatGPT gets the challenge as a tool result, other hosts keep the 401", () => {
+  const OPENAI = { "user-agent": "openai-mcp/1.0.0" };
+  const req = (headers) => ({ url: "/mcp", headers: Object.assign({ host: "mcp.rhylthyme.com" }, headers || {}) });
+  const body = (m) => Buffer.from(JSON.stringify(m));
+
+  const denied = OAuth.gate(req(OPENAI), body(call("list_my_programs", {}, 9)), ENV);
+  assert.equal(denied.status, 200);
+  assert.equal(denied.headers["WWW-Authenticate"], undefined);
+  const msg = JSON.parse(denied.body);
+  assert.equal(msg.id, 9);
+  assert.equal(msg.error, undefined);
+  assert.equal(msg.result.isError, true);
+  assert.match(msg.result.content[0].text, /Connect your Rhylthyme account/);
+  assert.deepEqual(msg.result._meta["mcp/www_authenticate"], [
+    'Bearer resource_metadata="https://mcp.rhylthyme.com/.well-known/oauth-protected-resource/mcp", error="insufficient_scope", error_description="list_my_programs needs the user\'s Rhylthyme account"',
+  ]);
+
+  const expired = OAuth.gate(req(Object.assign({ authorization: "Bearer " + EXPIRED }, OPENAI)), body(call("save_program", { program: {} })), ENV);
+  assert.equal(expired.status, 200);
+  assert.match(JSON.parse(expired.body).result._meta["mcp/www_authenticate"][0], /error="invalid_token", error_description="The access token expired"/);
+
+  assert.equal(OAuth.gate(req(OPENAI), body(call("validate_program", { program: {} })), ENV), null, "public tools stay anonymous");
+  assert.equal(OAuth.gate(req({ "user-agent": "Claude-User" }), body(call("list_my_programs")), ENV).status, 401);
+});
+
 test("HTTP entry: discovery documents", async () => {
   const res = fakeRes();
   await handler(fakeReq("GET", "/.well-known/oauth-protected-resource/kitchen/mcp"), res);
@@ -153,6 +181,30 @@ test("HTTP entry: an account tool with no credential gets 401, a public tool doe
     const schema = tools.find((t) => t.name === name).inputSchema;
     assert.ok(!(schema.required || []).includes("token"), `${name}: token must be optional so a connected account needs none`);
   }
+
+  // ChatGPT: the same call answers 200 with the challenge in the result.
+  const chatgpt = fakeRes();
+  await handler(fakeReq("POST", "/mcp", call("list_my_programs"), { "user-agent": "openai-mcp/1.0.0" }), chatgpt);
+  assert.equal(chatgpt.statusCode, 200);
+  assert.equal(chatgpt.headers["content-type"], "application/json");
+  assert.match(chatgpt.json().result._meta["mcp/www_authenticate"][0], /error="insufficient_scope"/);
+});
+
+// Per-tool auth policy (developers.openai.com/plugins/build/auth): account
+// tools need OAuth, tools that take an optional token can start anonymous,
+// the rest are anonymous only.
+test("every tool declares securitySchemes", async () => {
+  const res = fakeRes();
+  await handler(fakeReq("POST", "/mcp", { jsonrpc: "2.0", id: 3, method: "tools/list" }), res);
+  const tools = res.json().result.tools;
+  const schemes = (name) => (tools.find((t) => t.name === name)._meta || {}).securitySchemes;
+  const OAUTH = { type: "oauth2", scopes: ["openid", "email"] };
+  for (const t of tools) assert.ok(Array.isArray((t._meta || {}).securitySchemes), `${t.name}: securitySchemes`);
+  for (const name of OAuth.ACCOUNT_TOOLS) assert.deepEqual(schemes(name), [OAUTH], name);
+  assert.deepEqual(schemes("import_from_source"), [{ type: "noauth" }, OAUTH]);
+  assert.deepEqual(schemes("analyze_schedule"), [{ type: "noauth" }, OAUTH], "a connected account loads the caller's runs");
+  assert.deepEqual(schemes("validate_program"), [{ type: "noauth" }]);
+  assert.deepEqual(schemes("search_public_recipes"), [{ type: "noauth" }]);
 });
 
 test("HTTP entry: the bearer token in the header reaches the API call the tool makes", async () => {

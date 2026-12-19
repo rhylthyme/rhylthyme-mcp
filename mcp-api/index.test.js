@@ -1372,7 +1372,9 @@ test("tools/list stays inside its budget on every endpoint", async () => {
     const whole = JSON.stringify(tools).length;
     // 16000 held 18 tools; review_program made it 19. Raise this only with a new tool.
     assert.ok(seen <= 17000, `${vertical}: model-facing definitions are ${seen} chars (~${Math.round(seen / 4)} tokens); budget 17000`);
-    assert.ok(whole <= 25000, `${vertical}: tools/list is ${whole} chars; budget 25000`);
+    // 25000 before every tool carried _meta.securitySchemes (~50 chars each,
+    // read by the host, not the model).
+    assert.ok(whole <= 26500, `${vertical}: tools/list is ${whole} chars; budget 26500`);
     for (const tool of tools) {
       assert.ok(tool.description.length <= 400, `${vertical}/${tool.name}: description is ${tool.description.length} chars; keep it under 400 and put the rest in LONG_DESC`);
       assert.ok(modelFacing(tool) <= 2000, `${vertical}/${tool.name}: ${modelFacing(tool)} chars`);
