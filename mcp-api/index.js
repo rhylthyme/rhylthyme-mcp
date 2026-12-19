@@ -3195,9 +3195,12 @@ function _v2Server(server) {
   return new Proxy(server, {
     get(target, prop, receiver) {
       if (prop === "registerTool") {
+        // Every tool also declares its auth policy (OpenAI securitySchemes,
+        // see oauth.js), from the raw input shape before it is wrapped.
         return (name, cfg, cb) => target.registerTool(name, Object.assign({}, cfg, {
           inputSchema: _asObject(cfg.inputSchema || {}),
           ...(cfg.outputSchema ? { outputSchema: _asObject(cfg.outputSchema) } : {}),
+          _meta: Object.assign({ securitySchemes: OAuth.securitySchemesFor(name, cfg.inputSchema) }, cfg._meta || {}),
         }), cb);
       }
       if (prop === "registerPrompt") {

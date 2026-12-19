@@ -141,7 +141,34 @@ function callsIn(bodyBuf) {
     .map((m) => ({ id: m.id === undefined ? null : m.id, name: m.params.name, args: m.params.arguments || {} }));
 }
 
-// Decide whether to answer this POST with a 401 instead of running it.
+// ChatGPT does not open its Connect flow on an HTTP 401 to a tools/call. It
+// wants a tool result with isError and _meta["mcp/www_authenticate"] whose
+// challenge carries both error and error_description, and per-tool
+// securitySchemes (see securitySchemesFor). developers.openai.com/plugins/
+// build/auth, "Triggering authentication UI". OpenAI does not document how
+// its client identifies itself; `openai-mcp/1.0.0` is the User-Agent its
+// connector has sent since 2025. Any other host keeps the 401.
+function isOpenAIClient(headers) {
+  const ua = headers && (headers["user-agent"] || headers["User-Agent"]);
+  return /\bopenai\b|chatgpt/i.test(String(ua || ""));
+}
+
+// The scopes ChatGPT should ask for: the identity ones its Enterprise domain
+// checks need, not everything the authorization server lists (phone,
+// profile, offline_access).
+const OAUTH_SCHEME = { type: "oauth2", scopes: ["openid", "email"] };
+
+// A tool's auth policy as OpenAI's securitySchemes: account tools need the
+// account; a tool that takes an optional `token` works anonymously and does
+// more when connected; the rest are anonymous only.
+function securitySchemesFor(toolName, inputShape) {
+  if (ACCOUNT_TOOLS.has(toolName)) return [Object.assign({}, OAUTH_SCHEME)];
+  const takesToken = Boolean(inputShape && typeof inputShape === "object" && "token" in inputShape);
+  return takesToken ? [{ type: "noauth" }, Object.assign({}, OAUTH_SCHEME)] : [{ type: "noauth" }];
+}
+
+// Decide whether to answer this POST with a 401 (or, for ChatGPT, a tool
+// result carrying the challenge) instead of running it.
 // Returns null to proceed, or { status, headers, body }.
 function gate(req, bodyBuf, env) {
   if (!enabled(env)) return null;
@@ -157,13 +184,29 @@ function gate(req, bodyBuf, env) {
   } else {
     return null;
   }
+  const text = `Authorization required: ${description}. Connect your Rhylthyme account, or call the login tool for a token to paste.`;
+  if (isOpenAIClient(req.headers)) {
+    return {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: account[0].id,
+        result: {
+          content: [{ type: "text", text }],
+          isError: true,
+          _meta: { "mcp/www_authenticate": [challenge(req, error || "insufficient_scope", description)] },
+        },
+      }),
+    };
+  }
   return {
     status: 401,
     headers: { "WWW-Authenticate": challenge(req, error, description), "Content-Type": "application/json" },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: account[0].id,
-      error: { code: -32001, message: `Authorization required: ${description}. Connect your Rhylthyme account, or call the login tool for a token to paste.` },
+      error: { code: -32001, message: text },
     }),
   };
 }
@@ -243,5 +286,6 @@ module.exports = {
   ACCOUNT_TOOLS, WELL_KNOWN_RESOURCE, WELL_KNOWN_AS,
   enabled, issuer, authorizationServerMetadataUrl, protectedResourceMetadata, resourceMetadataUrl,
   challenge, bearerFrom, isExpired, needsAccount, gate, authorizationServerReady, _setReady,
+  isOpenAIClient, securitySchemesFor,
   handleWellKnown, withRequest, resolveToken,
 };
