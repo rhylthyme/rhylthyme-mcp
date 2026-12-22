@@ -70,6 +70,9 @@ test("protected-resource metadata names the endpoint asked about and Supabase as
   assert.equal(meta("/.well-known/oauth-protected-resource/mcp", "kitchen.rhylthyme.com").resource, "https://kitchen.rhylthyme.com/mcp");
   assert.equal(meta("/.well-known/oauth-protected-resource/../../etc").resource, "https://mcp.rhylthyme.com/mcp", "junk paths fall back");
   assert.deepEqual(meta("/.well-known/oauth-protected-resource").bearer_methods_supported, ["header"]);
+  // Directories read a github.com link here as "the hosting platform serves this".
+  assert.equal(meta("/.well-known/oauth-protected-resource").resource_documentation,
+    "https://docs.rhylthyme.com/getting-started/rhylthyme-and-rhylthyme-mcp/");
 });
 
 test("bearer parsing and expiry", () => {

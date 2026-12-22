@@ -88,7 +88,7 @@ function protectedResourceMetadata(req, env) {
     authorization_servers: [issuer(env)],
     bearer_methods_supported: ["header"],
     resource_name: "Rhylthyme",
-    resource_documentation: "https://github.com/rhylthyme/rhylthyme-mcp#readme",
+    resource_documentation: "https://docs.rhylthyme.com/getting-started/rhylthyme-and-rhylthyme-mcp/",
   };
 }
 
@@ -270,8 +270,16 @@ async function handleWellKnown(req, res, env) {
 }
 
 // Run `fn` with the request's bearer token available to tool handlers.
+// The caller's IP as the platform saw it (Vercel overwrites
+// X-Forwarded-For, so its first entry is the connecting client).
+function clientIpFrom(headers) {
+  const raw = headers && (headers["x-forwarded-for"] || headers["X-Forwarded-For"]);
+  const first = String(raw || "").split(",")[0].trim();
+  return first || null;
+}
+
 function withRequest(req, fn) {
-  return store.run({ bearer: bearerFrom(req.headers) }, fn);
+  return store.run({ bearer: bearerFrom(req.headers), clientIp: clientIpFrom(req.headers) }, fn);
 }
 
 // What a tool should use: an explicit `token` argument wins (the CLI, and
@@ -282,10 +290,15 @@ function resolveToken(argToken) {
   return (ctx && ctx.bearer) || null;
 }
 
+function clientIp() {
+  const ctx = store.getStore();
+  return (ctx && ctx.clientIp) || null;
+}
+
 module.exports = {
   ACCOUNT_TOOLS, WELL_KNOWN_RESOURCE, WELL_KNOWN_AS,
   enabled, issuer, authorizationServerMetadataUrl, protectedResourceMetadata, resourceMetadataUrl,
   challenge, bearerFrom, isExpired, needsAccount, gate, authorizationServerReady, _setReady,
   isOpenAIClient, securitySchemesFor,
-  handleWellKnown, withRequest, resolveToken,
+  handleWellKnown, withRequest, resolveToken, clientIp,
 };

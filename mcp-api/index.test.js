@@ -1613,3 +1613,56 @@ test("step alerts are documented and show in the visualize itinerary", () => {
   // Accepted by the tool input schema.
   assert.equal(handler._schemas.Program.safeParse(p).success, true);
 });
+
+// /api/share and /api/import/search are rate-limited per caller on
+// rhylthyme.com. Without these headers every signed-out MCP user would be
+// counted as the MCP function's own IP.
+test("calls rhylthyme.com rate-limits carry the caller: token, or relay proof and client IP", async () => {
+  const OAuth = require("./oauth.js");
+  const req = { headers: { "x-forwarded-for": "192.0.2.5, 10.0.0.1", authorization: "Bearer user-tok" } };
+  const saved = process.env.RHYLTHYME_RELAY_SECRET;
+  try {
+    process.env.RHYLTHYME_RELAY_SECRET = "s3cret";
+    const h = OAuth.withRequest(req, () => handler._callerHeaders(OAuth.resolveToken()));
+    assert.equal(h.Authorization, "Bearer user-tok");
+    assert.equal(h["X-Rhylthyme-Relay"], "s3cret");
+    assert.equal(h["X-Rhylthyme-Client-IP"], "192.0.2.5");
+    const anon = OAuth.withRequest({ headers: { "x-forwarded-for": "192.0.2.6" } },
+      () => handler._callerHeaders(OAuth.resolveToken()));
+    assert.equal(anon.Authorization, undefined);
+    assert.equal(anon["X-Rhylthyme-Client-IP"], "192.0.2.6");
+    delete process.env.RHYLTHYME_RELAY_SECRET;
+    const unset = OAuth.withRequest(req, () => handler._callerHeaders(null));
+    assert.equal(unset["X-Rhylthyme-Relay"], undefined);
+    assert.equal(unset["X-Rhylthyme-Client-IP"], undefined);
+  } finally {
+    if (saved === undefined) delete process.env.RHYLTHYME_RELAY_SECRET;
+    else process.env.RHYLTHYME_RELAY_SECRET = saved;
+  }
+});
+
+test("visualize_schedule and import search send the caller headers", async () => {
+  const { client } = await connect("generic");
+  const realFetch = global.fetch;
+  const saved = process.env.RHYLTHYME_RELAY_SECRET;
+  const seen = [];
+  process.env.RHYLTHYME_RELAY_SECRET = "s3cret";
+  global.fetch = async (url, options) => {
+    seen.push({ url: String(url), headers: (options && options.headers) || {} });
+    return { ok: true, status: 200, json: async () => ({ share_id: "abc", url: "https://www.rhylthyme.com?share=abc", results: [] }) };
+  };
+  try {
+    await client.callTool({ name: "visualize_schedule", arguments: { program: GOOD } });
+    await client.callTool({ name: "import_from_source", arguments: { source: "protocolsio", action: "search", query: "pcr", token: "tok" } });
+    const share = seen.filter((s) => s.url.endsWith("/api/share"));
+    assert.equal(share.length, 1, JSON.stringify(seen.map((s) => s.url)));
+    for (const s of share) assert.equal(s.headers["X-Rhylthyme-Relay"], "s3cret");
+    const search = seen.find((s) => s.url.endsWith("/api/import/search"));
+    assert.equal(search.headers.Authorization, "Bearer tok");
+    assert.equal(search.headers["X-Rhylthyme-Relay"], "s3cret");
+  } finally {
+    global.fetch = realFetch;
+    if (saved === undefined) delete process.env.RHYLTHYME_RELAY_SECRET;
+    else process.env.RHYLTHYME_RELAY_SECRET = saved;
+  }
+});
