@@ -257,7 +257,7 @@ function serverInfoFor(key) {
     version: SERVER_VERSION,
     description: v.description,
     websiteUrl: v.hostBase,
-    icons: [{ src: `${API_BASE}/static/favicon-192x192.png`, mimeType: "image/png", sizes: ["192x192"] }],
+    icons: [{ src: `${API_BASE}/static/images/logo-md.png`, mimeType: "image/png", sizes: ["256x256"] }],
   };
 }
 
@@ -855,6 +855,22 @@ function apiError(prefix, resp, body) {
   }
   return errorResult(`${prefix} (${resp ? resp.status : "network"})${msg ? `: ${msg}` : ""}`);
 }
+// Headers for the calls rhylthyme.com rate-limits by caller (/api/share,
+// /api/import/search): the user's token when signed in, and the relay
+// secret plus the IP this server saw, so signed-out MCP users are counted
+// one by one instead of all as this function's own IP.
+function callerHeaders(token) {
+  const h = { "Content-Type": "application/json" };
+  if (token) h.Authorization = "Bearer " + token;
+  const secret = (process.env.RHYLTHYME_RELAY_SECRET || "").trim();
+  if (secret) {
+    h["X-Rhylthyme-Relay"] = secret;
+    const ip = OAuth.clientIp();
+    if (ip) h["X-Rhylthyme-Client-IP"] = ip;
+  }
+  return h;
+}
+
 function fetchOpts(extra, timeoutMs) {
   return Object.assign({ signal: AbortSignal.timeout(timeoutMs || FETCH_TIMEOUT_MS) }, extra || {});
 }
@@ -1139,7 +1155,7 @@ async function createShareForProgram(program) {
   try {
     const resp = await fetch(`${API_BASE}/api/share`, fetchOpts({
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: callerHeaders(OAuth.resolveToken()),
       body: JSON.stringify({ program }),
     }, 10000));
     if (!resp.ok) return null;
@@ -1569,7 +1585,7 @@ function registerVisualizeSchedule(server, vertical) {
       try {
         shareResp = await fetch(`${API_BASE}/api/share`, fetchOpts({
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: callerHeaders(OAuth.resolveToken()),
           body: JSON.stringify({ program }),
         }));
       } catch (e) {
@@ -1748,9 +1764,7 @@ function registerImportFromSource(server, vertical) {
     },
     async ({ source, action, query, text, token, enrich }) => {
       token = OAuth.resolveToken(token);
-      const authHeader = token
-        ? { Authorization: "Bearer " + token, "Content-Type": "application/json" }
-        : { "Content-Type": "application/json" };
+      const authHeader = callerHeaders(token);
 
       // ---- Benchling branch ----
       // Routes through the per-user, token-aware Rhylthyme endpoints
@@ -3582,6 +3596,7 @@ module.exports._serverInstructions = serverInstructions;
 module.exports._schemas = { Program, AnyProgram };
 module.exports._VERTICALS = VERTICALS;
 module.exports._serverInfoFor = serverInfoFor;
+module.exports._callerHeaders = callerHeaders;
 module.exports._programTotalSec = _programTotalSec;
 module.exports._renderSvgGantt = renderSvgGantt;
 module.exports._resvgOptions = resvgOptions;
