@@ -88,7 +88,7 @@ function protectedResourceMetadata(req, env) {
     authorization_servers: [issuer(env)],
     bearer_methods_supported: ["header"],
     resource_name: "Rhylthyme",
-    resource_documentation: "https://github.com/rhylthyme/rhylthyme-mcp#readme",
+    resource_documentation: "https://docs.rhylthyme.com/getting-started/rhylthyme-and-rhylthyme-mcp/",
   };
 }
 
