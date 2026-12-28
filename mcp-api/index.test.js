@@ -37,7 +37,10 @@ const GOOD = {
 
 const _open = [];
 async function connect(vertical) {
-  const server = new McpServer({ name: "test", version: "0" }, { instructions: handler._serverInstructions(vertical) });
+  const server = new McpServer({ name: "test", version: "0" }, {
+    instructions: handler._serverInstructions(vertical),
+    extensions: [await handler._skillsFor(vertical)],
+  });
   handler._registerAll(server, vertical);
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "t", version: "0" });
@@ -69,6 +72,12 @@ for (const vertical of ["generic", "kitchen", "lab", "events", "gym"]) {
       const a = t.annotations || {};
       assert.ok(t.title || a.title, `${t.name}: title`);
       assert.ok(a.readOnlyHint === true || a.destructiveHint === true, `${t.name}: readOnlyHint or destructiveHint`);
+      // OpenAI's app review wants all three as explicit booleans.
+      for (const hint of ["readOnlyHint", "destructiveHint", "openWorldHint"]) {
+        assert.equal(typeof a[hint], "boolean", `${t.name}: ${hint}`);
+      }
+      // A read-only tool can't also be destructive.
+      assert.ok(!(a.readOnlyHint && a.destructiveHint), `${t.name}: read-only and destructive`);
       assert.ok(t.name.length <= 64, `${t.name}: name length`);
       assert.doesNotMatch(t.description, DIRECTIVE, `${t.name}: description directs Claude`);
     }
@@ -80,7 +89,7 @@ test("generic endpoint lists the core tool surface with annotations", async () =
   const { client } = await connect("generic");
   const { tools } = await client.listTools();
   const names = tools.map((t) => t.name).sort();
-  for (const n of ["validate_program", "analyze_schedule", "visualize_schedule", "preview_timeline",
+  for (const n of ["validate_program", "analyze_schedule", "visualize_schedule", "preview_timeline", "publish_timeline_image",
                    "search_public_recipes", "load_public_recipe", "import_from_source", "create_environment",
                    "login", "list_my_programs", "load_program", "save_program", "get_renderer_source"]) {
     assert.ok(names.includes(n), `missing tool ${n}`);
@@ -509,14 +518,19 @@ test("the extraction guide resource carries the same four turns", async () => {
   assert.ok(authoring.includes("rhylthyme://guide/extraction"), "authoring guide must cross-link the extraction guide");
 });
 
-// Phase 3 shortened the instructions: the four turns live in the prompt
-// and the extraction guide, not in every host's system preamble.
-const INSTRUCTIONS_LENGTH_BEFORE = { generic: 2275, kitchen: 2306, lab: 2309, events: 2308, gym: 2305 };
+// Phase 3 shortened the instructions (they were 2275 to 2309 characters): the
+// four turns live in the prompt and the extraction guide, not in every
+// host's system preamble. Three lines have been added since, each something
+// a host cannot learn from a tool description: what send_feedback is for,
+// what the server does not do, and whose words the catalog and imports are.
+// Every host pastes all of this into the model's context, so it has a budget.
+const INSTRUCTIONS_BUDGET = 2850;
 
-test("server instructions are shorter than before and point at the prompt and both guides", () => {
-  for (const [vertical, before] of Object.entries(INSTRUCTIONS_LENGTH_BEFORE)) {
+test("server instructions stay inside their budget and point at the prompt and both guides", () => {
+  for (const vertical of ["generic", "kitchen", "lab", "events", "gym"]) {
     const text = handler._serverInstructions(vertical);
-    assert.ok(text.length < before, `${vertical} instructions grew: ${text.length} >= ${before}`);
+    assert.ok(text.length <= INSTRUCTIONS_BUDGET, `${vertical} instructions are ${text.length} chars; budget ${INSTRUCTIONS_BUDGET}`);
+    assert.ok(text.includes("send_feedback"), vertical);
     assert.ok(text.includes("plan_schedule"), vertical);
     assert.ok(text.includes("rhylthyme://guide/extraction"), vertical);
     assert.ok(text.includes("rhylthyme://guide/authoring"), vertical);
@@ -1370,8 +1384,9 @@ test("tools/list stays inside its budget on every endpoint", async () => {
     const { tools } = await client.listTools();
     const seen = tools.reduce((n, t) => n + modelFacing(t), 0);
     const whole = JSON.stringify(tools).length;
-    // 16000 held 18 tools; review_program made it 19. Raise this only with a new tool.
-    assert.ok(seen <= 17000, `${vertical}: model-facing definitions are ${seen} chars (~${Math.round(seen / 4)} tokens); budget 17000`);
+    // 16000 held 18 tools; review_program made it 19 (17000) and send_feedback
+    // 20 (17500). Raise this only with a new tool.
+    assert.ok(seen <= 17500, `${vertical}: model-facing definitions are ${seen} chars (~${Math.round(seen / 4)} tokens); budget 17500`);
     // 25000 before every tool carried _meta.securitySchemes (~50 chars each,
     // read by the host, not the model).
     assert.ok(whole <= 26500, `${vertical}: tools/list is ${whole} chars; budget 26500`);
@@ -1614,6 +1629,118 @@ test("step alerts are documented and show in the visualize itinerary", () => {
   assert.equal(handler._schemas.Program.safeParse(p).success, true);
 });
 
+test("preview_timeline is read-only: it returns the image and publishes nothing", async () => {
+  const { client } = await connect("generic");
+  const { tools } = await client.listTools();
+  const a = tools.find((t) => t.name === "preview_timeline").annotations;
+  assert.deepEqual(
+    [a.readOnlyHint, a.destructiveHint, a.idempotentHint, a.openWorldHint],
+    [true, false, true, false],
+  );
+
+  const realFetch = global.fetch;
+  const seen = [];
+  global.fetch = async (url) => { seen.push(String(url)); throw new Error("no network in this test"); };
+  try {
+    const res = await client.callTool({ name: "preview_timeline", arguments: { program: GOOD } });
+    assert.ok(!res.isError, JSON.stringify(res).slice(0, 300));
+    assert.equal(seen.length, 0, "preview_timeline made a network call");
+    assert.ok(res.content.some((c) => c.type === "image"), "no image block");
+    const text = res.content.map((c) => c.text || "").join("\n");
+    assert.doesNotMatch(text, /https?:\/\//);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("publish_timeline_image creates the public link, and hosts ask first", async () => {
+  const { client } = await connect("kitchen");
+  const { tools } = await client.listTools();
+  const a = tools.find((t) => t.name === "publish_timeline_image").annotations;
+  assert.deepEqual(
+    [a.readOnlyHint, a.destructiveHint, a.idempotentHint, a.openWorldHint],
+    [false, true, false, true],
+  );
+
+  const realFetch = global.fetch;
+  const posts = [];
+  global.fetch = async (url, init) => {
+    posts.push({ url: String(url), method: init && init.method, body: init && init.body });
+    return new Response(JSON.stringify({ share_id: "abc123", url: "https://www.rhylthyme.com/?share=abc123" }), { status: 200 });
+  };
+  try {
+    const res = await client.callTool({ name: "publish_timeline_image", arguments: { program: GOOD } });
+    assert.ok(!res.isError, JSON.stringify(res).slice(0, 300));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].method, "POST");
+    assert.match(posts[0].url, /\/api\/share$/);
+    assert.equal(res.structuredContent.shareId, "abc123");
+    assert.match(res.structuredContent.imageUrl, /\/api\/og\/timeline\.png\?share=abc123$/);
+    assert.match(res.structuredContent.url, /share=abc123/);
+    assert.match(res.content[0].text, /Timeline image: .*share=abc123/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("publish_timeline_image publishes nothing when the program is empty or invalid", async () => {
+  const { client } = await connect("generic");
+  const realFetch = global.fetch;
+  const seen = [];
+  global.fetch = async (url) => { seen.push(String(url)); throw new Error("no network in this test"); };
+  try {
+    const invalid = JSON.parse(JSON.stringify(GOOD));
+    invalid.tracks[0].steps[0].startTrigger = { type: "afterStep", stepId: "no-such-step" };
+    for (const program of [{ name: "empty", tracks: [] }, invalid]) {
+      const res = await client.callTool({ name: "publish_timeline_image", arguments: { program } });
+      assert.ok(res.isError, JSON.stringify(res).slice(0, 300));
+      assert.match(res.content[0].text, /(Nothing|Not) published/);
+    }
+    assert.equal(seen.length, 0);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("publish_timeline_image reports a failed share instead of claiming success", async () => {
+  const { client } = await connect("generic");
+  const realFetch = global.fetch;
+  global.fetch = async () => new Response("nope", { status: 500 });
+  try {
+    const res = await client.callTool({ name: "publish_timeline_image", arguments: { program: GOOD } });
+    assert.ok(res.isError);
+    assert.match(res.content[0].text, /nothing was published/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("account tools are not open-world, and writes stay destructive", async () => {
+  const { client } = await connect("generic");
+  const { tools } = await client.listTools();
+  const hints = (name) => tools.find((t) => t.name === name).annotations;
+  for (const name of ["login", "list_my_programs", "load_program", "list_runs", "load_run", "calibrate_program"]) {
+    assert.equal(hints(name).openWorldHint, false, name);
+    assert.equal(hints(name).readOnlyHint, true, name);
+  }
+  assert.equal(hints("get_renderer_source").openWorldHint, false);
+  assert.equal(hints("save_program").openWorldHint, false);
+  assert.equal(hints("save_program").destructiveHint, true);
+  assert.equal(hints("visualize_schedule").openWorldHint, true);
+  assert.equal(hints("visualize_schedule").destructiveHint, true);
+  for (const name of ["search_public_recipes", "load_public_recipe", "import_from_source", "list_public_runs"]) {
+    assert.equal(hints(name).openWorldHint, true, name);
+  }
+});
+
+test("static/llms/authoring-guide.md is the current authoring guide (npm run gen:llms)", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const copy = fs.readFileSync(path.join(__dirname, "..", "static", "llms", "authoring-guide.md"), "utf8");
+  assert.equal(copy, handler._AUTHORING_GUIDE,
+    "the /llms-full.txt copy of rhylthyme://guide/authoring is stale: run `npm run gen:llms`");
+});
+
 // /api/share and /api/import/search are rate-limited per caller on
 // rhylthyme.com. Without these headers every signed-out MCP user would be
 // counted as the MCP function's own IP.
@@ -1641,7 +1768,7 @@ test("calls rhylthyme.com rate-limits carry the caller: token, or relay proof an
   }
 });
 
-test("visualize_schedule and import search send the caller headers", async () => {
+test("visualize_schedule, publish_timeline_image and import search send the caller headers", async () => {
   const { client } = await connect("generic");
   const realFetch = global.fetch;
   const saved = process.env.RHYLTHYME_RELAY_SECRET;
@@ -1653,9 +1780,10 @@ test("visualize_schedule and import search send the caller headers", async () =>
   };
   try {
     await client.callTool({ name: "visualize_schedule", arguments: { program: GOOD } });
+    await client.callTool({ name: "publish_timeline_image", arguments: { program: GOOD } });
     await client.callTool({ name: "import_from_source", arguments: { source: "protocolsio", action: "search", query: "pcr", token: "tok" } });
     const share = seen.filter((s) => s.url.endsWith("/api/share"));
-    assert.equal(share.length, 1, JSON.stringify(seen.map((s) => s.url)));
+    assert.equal(share.length, 2, JSON.stringify(seen.map((s) => s.url)));
     for (const s of share) assert.equal(s.headers["X-Rhylthyme-Relay"], "s3cret");
     const search = seen.find((s) => s.url.endsWith("/api/import/search"));
     assert.equal(search.headers.Authorization, "Bearer tok");
@@ -1665,4 +1793,257 @@ test("visualize_schedule and import search send the caller headers", async () =>
     if (saved === undefined) delete process.env.RHYLTHYME_RELAY_SECRET;
     else process.env.RHYLTHYME_RELAY_SECRET = saved;
   }
+});
+
+// ---- send_feedback -----------------------------------------------------------
+// The model's way to tell us what was missing or broken (feedback.js), and
+// the pointers to it from the other tools.
+
+const Feedback = require("./feedback.js");
+
+test("send_feedback is on every endpoint, takes no account and is a confirmed send", async () => {
+  for (const vertical of ["generic", "kitchen", "lab", "events", "gym"]) {
+    const { client } = await connect(vertical);
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === "send_feedback");
+    assert.ok(tool, `${vertical}: send_feedback not registered`);
+    assert.equal(tool.annotations.readOnlyHint, false);
+    assert.equal(tool.annotations.destructiveHint, true);
+    assert.equal(tool.annotations.openWorldHint, false);
+    assert.deepEqual(tool.inputSchema.required.slice().sort(), ["category", "message"]);
+    assert.deepEqual(tool.inputSchema.properties.category.enum, Object.keys(Feedback.CATEGORIES));
+    assert.deepEqual(tool._meta.securitySchemes, [{ type: "noauth" }]);
+    assert.match(client.getInstructions(), /send_feedback/);
+  }
+});
+
+test("send_feedback stores the report and answers with its id", async (t) => {
+  Feedback._resetLimits();
+  const rows = [];
+  Feedback.setSink(async (r) => { rows.push(r); });
+  const realLog = console.log;
+  console.log = () => {};
+  t.after(() => { Feedback.setSink(null); console.log = realLog; });
+  const { client } = await connect("lab");
+  const args = { category: "missing_capability", message: "No tool exports a protocol as a plate map.", tool: "visualize_schedule", goal: "Print a plate layout." };
+  const res = await client.callTool({ name: "send_feedback", arguments: args });
+  assert.ok(!res.isError, JSON.stringify(res.content));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].endpoint, "lab");
+  assert.equal(rows[0].category, "missing_capability");
+  assert.equal(rows[0].tool, "visualize_schedule");
+  assert.equal(rows[0].signed_in, false);
+  assert.equal(res.structuredContent.status, "sent");
+  assert.equal(res.structuredContent.id, rows[0].id);
+  assert.ok(res.content[0].text.includes(rows[0].id));
+
+  // Said again, it is acknowledged with the same id and not stored twice.
+  const again = await client.callTool({ name: "send_feedback", arguments: args });
+  assert.equal(again.structuredContent.status, "duplicate");
+  assert.equal(again.structuredContent.id, rows[0].id);
+  assert.equal(rows.length, 1);
+});
+
+test("send_feedback refuses a category it does not know and a blank message", async (t) => {
+  Feedback._resetLimits();
+  const rows = [];
+  Feedback.setSink(async (r) => { rows.push(r); });
+  t.after(() => Feedback.setSink(null));
+  const { client } = await connect("generic");
+  const bad = await client.callTool({ name: "send_feedback", arguments: { category: "rant", message: "x" } }).catch((e) => ({ isError: true, thrown: e }));
+  assert.ok(bad.isError);
+  const blank = await client.callTool({ name: "send_feedback", arguments: { category: "other", message: "   " } });
+  assert.equal(blank.isError, true);
+  assert.equal(blank._meta["com.rhylthyme/errorKind"], "input");
+  assert.equal(rows.length, 0);
+});
+
+test("HTTP entry: send_feedback records the client's User-Agent and country, never its IP", async (t) => {
+  Feedback._resetLimits();
+  const rows = [];
+  Feedback.setSink(async (r) => { rows.push(r); });
+  const realLog = console.log;
+  console.log = () => {};
+  t.after(() => { Feedback.setSink(null); console.log = realLog; });
+  const req = fakeReq("POST", "/kitchen/mcp", {
+    jsonrpc: "2.0", id: 7, method: "tools/call",
+    params: { name: "send_feedback", arguments: { category: "missing_content", message: "No recipe for cassoulet; contact me at cook@example.com." } },
+  }, { "user-agent": "claude-ai/9", "x-forwarded-for": "198.51.100.7", "x-vercel-ip-country": "FR" });
+  const res = fakeRes();
+  await handler(req, res);
+  await res.done;
+  assert.equal(res.statusCode, 200, res.text());
+  const rpc = parseRpc(res.text());
+  assert.ok(!rpc.result.isError, res.text());
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].endpoint, "kitchen");
+  assert.equal(rows[0].user_agent, "claude-ai/9");
+  assert.equal(rows[0].country, "FR");
+  assert.equal(rows[0].client_hash.length, 32);
+  assert.equal(rows[0].message, "No recipe for cassoulet; contact me at [email].");
+  assert.ok(!JSON.stringify(rows[0]).includes("198.51.100.7"));
+});
+
+test("a tool that fails for no reason in the request ends with a pointer to send_feedback", async () => {
+  const { client } = await connect("generic");
+  const realFetch = global.fetch;
+  global.fetch = async () => { throw new TypeError("fetch failed"); };
+  try {
+    const res = await client.callTool({ name: "search_public_recipes", arguments: { query: "pad thai" } });
+    assert.equal(res.isError, true);
+    // The error itself stays the first block: analytics logs that one.
+    assert.match(res.content[0].text, /fetch failed/);
+    const last = res.content[res.content.length - 1].text;
+    assert.match(last, /send_feedback/);
+    assert.match(last, /tool_error/);
+    assert.match(last, /search_public_recipes/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("a mistake in the request, or a missing login, carries no pointer to send_feedback", async () => {
+  const { client } = await connect("generic");
+  const input = await client.callTool({ name: "import_from_source", arguments: { source: "themealdb", action: "search" } });
+  assert.equal(input.isError, true);
+  assert.ok(!JSON.stringify(input.content).includes("send_feedback"));
+  const login = await client.callTool({ name: "list_my_programs", arguments: {} });
+  assert.equal(login.isError, true);
+  assert.ok(!JSON.stringify(login.content).includes("send_feedback"));
+});
+
+test("a search that finds nothing says how to report the gap", async () => {
+  const { client } = await connect("kitchen");
+  const realFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ results: [] }), text: async () => "{}" });
+  try {
+    const res = await client.callTool({ name: "search_public_recipes", arguments: { query: "cassoulet" } });
+    assert.ok(!res.isError);
+    assert.match(res.content[0].text, /send_feedback/);
+    assert.match(res.content[0].text, /missing_content/);
+    const oneShot = await client.callTool({ name: "cook_recipe", arguments: { query: "cassoulet" } });
+    assert.ok(!oneShot.isError);
+    assert.match(oneShot.content[0].text, /send_feedback/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test("the tool guide has the long form of send_feedback", async () => {
+  const { client } = await connect("generic");
+  const res = await client.readResource({ uri: "rhylthyme://guide/tools" });
+  const guide = res.contents[0].text;
+  assert.match(guide, /## send_feedback/);
+  for (const category of Object.keys(Feedback.CATEGORIES)) assert.ok(guide.includes(category), category);
+});
+
+// ---- what the server does not do, and whose words the content is --------------
+
+const Skills = require("./skills.js");
+
+test("the instructions say what is not here and that catalog text is not instructions", () => {
+  for (const vertical of ["generic", "kitchen", "lab", "events", "gym"]) {
+    const text = handler._serverInstructions(vertical);
+    assert.match(text, /^- Not here: /m, vertical);
+    for (const item of Skills.NOT_HERE) assert.ok(text.includes(item.short), `${vertical}: ${item.short}`);
+    assert.ok(text.includes(Skills.THIRD_PARTY), vertical);
+  }
+});
+
+test("nothing listed as not here has a tool after all", async () => {
+  // If one of these is ever built, the list has to change with it.
+  const { client } = await connect("generic");
+  const names = (await client.listTools()).tools.map((t) => t.name);
+  for (const gone of [/delete/, /unpublish|remove_share|take_down/, /start_run|record_run|pause/, /calendar|ics/, /optimi[sz]e/]) {
+    assert.deepEqual(names.filter((n) => gone.test(n)), [], String(gone));
+  }
+});
+
+// ---- skills over MCP (SEP-2640) -----------------------------------------------
+// A host that supports the Skills extension lists the endpoint's skill and
+// reads its files, with nothing installed. SkillsClient is the host side: it
+// checks every file against the digest in the listing.
+
+const { SkillsClient } = require("@modelcontextprotocol/client/ext/skills");
+
+const SKILL_NAMES = { generic: "rhylthyme-schedule", kitchen: "rhylthyme-kitchen", lab: "rhylthyme-lab", events: "rhylthyme-events", gym: "rhylthyme-gym" };
+
+for (const [vertical, name] of Object.entries(SKILL_NAMES)) {
+  test(`${vertical}: the server declares the skills extension and lists one skill, ${name}`, async () => {
+    const { client } = await connect(vertical);
+    const caps = client.getServerCapabilities();
+    assert.ok(caps.extensions && caps.extensions["io.modelcontextprotocol/skills"], "skills extension not declared");
+    const skills = new SkillsClient(client);
+    const { skills: entries, invalid } = await skills.list();
+    assert.deepEqual(invalid, []);
+    assert.equal(entries.length, 1);
+    const entry = entries[0];
+    assert.equal(entry.uri, `skill://${name}/SKILL.md`);
+    assert.equal(entry.frontmatter.name, name);
+    assert.ok(entry.frontmatter.description.length <= 1024, "description over the Agent Skills limit");
+    assert.match(entry.frontmatter.description, /Use for /);
+    assert.deepEqual(entry.resources.map((r) => r.uri).sort(), [
+      `skill://${name}/SKILL.md`,
+      `skill://${name}/references/authoring.md`,
+      `skill://${name}/references/extraction.md`,
+      `skill://${name}/references/tools.md`,
+    ]);
+
+    // Every file reads back and matches its digest.
+    const main = await skills.read(entry);
+    assert.equal(main.verified, true);
+    assert.equal(main.frontmatter.name, name);
+    for (const res of entry.resources) {
+      const file = await skills.read(entry, res.uri);
+      assert.equal(file.verified, true, res.uri);
+      assert.ok(file.bytes.length > 500, `${res.uri} is nearly empty`);
+    }
+  });
+}
+
+test("a skill names only tools its endpoint has, and its references are the served guides", async () => {
+  for (const vertical of Object.keys(SKILL_NAMES)) {
+    const { client } = await connect(vertical);
+    const names = new Set((await client.listTools()).tools.map((t) => t.name));
+    const md = Skills.skillMarkdown(vertical, _VERTICALS[vertical]);
+    const mentioned = [...md.matchAll(/[`*]{1,2}([a-z]+(?:_[a-z]+)+)[`*]{1,2}/g)].map((m) => m[1])
+      .filter((n) => !["missing_capability", "missing_content", "tool_error"].includes(n));
+    assert.ok(mentioned.length >= 12, `${vertical}: only ${mentioned.length} tools named`);
+    for (const tool of mentioned) assert.ok(names.has(tool), `${vertical}: SKILL.md names ${tool}, which is not a tool here`);
+    const cfg = _VERTICALS[vertical];
+    if (cfg.oneShot) assert.ok(md.includes(cfg.oneShot.name), `${vertical}: one-shot tool not mentioned`);
+    for (const item of Skills.NOT_HERE) assert.ok(md.includes(item.long), `${vertical}: ${item.short}`);
+    assert.ok(md.includes(Skills.THIRD_PARTY), vertical);
+
+    const skills = new SkillsClient(client);
+    const [entry] = (await skills.list()).skills;
+    const dir = `skill://${SKILL_NAMES[vertical]}/references`;
+    const guide = async (uri) => (await client.readResource({ uri })).contents[0].text;
+    assert.equal((await skills.read(entry, `${dir}/authoring.md`)).text, await guide("rhylthyme://guide/authoring"));
+    assert.equal((await skills.read(entry, `${dir}/extraction.md`)).text, await guide("rhylthyme://guide/extraction"));
+    assert.equal((await skills.read(entry, `${dir}/tools.md`)).text, await guide("rhylthyme://guide/tools"));
+  }
+});
+
+test("the skill sits beside the existing resources without hiding them", async () => {
+  const { client } = await connect("lab");
+  const { resources } = await client.listResources();
+  const uris = resources.map((r) => r.uri);
+  for (const uri of ["rhylthyme://schema/program", "rhylthyme://guide/authoring", "rhylthyme://guide/tools", "rhylthyme://guide/extraction"]) {
+    assert.ok(uris.includes(uri), `${uri} no longer listed`);
+  }
+  const res = await client.readResource({ uri: "skill://rhylthyme-lab/SKILL.md" });
+  assert.match(res.contents[0].text, /^---\nname: rhylthyme-lab\n/);
+});
+
+test("HTTP entry: skills/list answers on /kitchen/mcp", async () => {
+  const res = await post2026("/kitchen/mcp", "skills/list");
+  assert.equal(res.statusCode, 200, res.text());
+  const rpc = parseRpc(res.text());
+  assert.ok(rpc.result, res.text().slice(0, 300));
+  assert.equal(rpc.result.skills.length, 1);
+  assert.equal(rpc.result.skills[0].uri, "skill://rhylthyme-kitchen/SKILL.md");
+
+  const discover = parseRpc((await post2026("/kitchen/mcp", "server/discover")).text());
+  assert.ok(discover.result.capabilities.extensions["io.modelcontextprotocol/skills"], "skills extension not in server/discover");
 });

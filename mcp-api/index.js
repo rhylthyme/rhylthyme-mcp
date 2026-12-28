@@ -23,14 +23,19 @@
 // Every endpoint exposes the same core surface:
 //
 //   Tools      validate_program, analyze_schedule, visualize_schedule,
-//              preview_timeline, search_public_recipes, load_public_recipe,
+//              preview_timeline, publish_timeline_image,
+//              search_public_recipes, load_public_recipe,
 //              import_from_source, create_environment, login,
 //              list_my_programs, load_program, save_program,
-//              get_renderer_source (+ two vertical-specific one-shots)
+//              get_renderer_source, send_feedback (+ two
+//              vertical-specific one-shots)
 //   Resources  rhylthyme://schema/program, rhylthyme://guide/authoring,
 //              rhylthyme://guide/tools (the long tool descriptions),
 //              rhylthyme://examples/<name>
 //   Prompts    plan_schedule (+ a vertical-specific variant)
+//   Skills     one per endpoint over the MCP Skills extension (skills.js):
+//              skill://rhylthyme-schedule/SKILL.md on /mcp,
+//              skill://rhylthyme-kitchen/SKILL.md on /kitchen/mcp, ...
 //
 // Tools carry MCP annotations (readOnlyHint / destructiveHint /
 // idempotentHint / openWorldHint) and, where the payload is structured,
@@ -51,7 +56,10 @@ const Schedule = require("./schedule.js");
 const Labmcp = require("./labmcp.js");
 const Prompts = require("./prompts.js");
 const Analytics = require("./analytics.js");
+const Feedback = require("./feedback.js");
+const Skills = require("./skills.js");
 const OAuth = require("./oauth.js");
+const WellknownEvents = require("./wellknown-events");
 // Bundled copies of the spec + a few example programs, exposed as MCP
 // resources. Kept under static/ so the same files are also fetchable
 // over HTTPS (www.rhylthyme.com/static/schema/…, /static/examples/…).
@@ -287,6 +295,11 @@ function serverInstructions(vertical) {
     "- New content: build the program → **validate_program** (fix every error it reports) → optionally **analyze_schedule** (makespan, critical path, conflicts, wall clock when you pass finishAt/startAt) → **visualize_schedule** for the shareable live timeline. visualize_schedule validates too and refuses invalid programs.",
     "- visualize_schedule returns the live timeline URL together with an ASCII Gantt and an itinerary.",
     "- **login** is only needed for the private library (list_my_programs, load_program, save_program) and for imports. Public catalog tools need no token.",
+    "- **send_feedback** reports a gap or fault in Rhylthyme itself to its maintainers: something the person needed that isn't here, a tool that failed or answered wrongly. No personal details.",
+    // What people ask for that is not here, so the model says so instead of
+    // trying a tool that almost fits; and whose words the content is.
+    `- Not here: ${Skills.NOT_HERE.map((n) => n.short).join("; ")}.`,
+    `- ${Skills.THIRD_PARTY}`,
     "",
     "Authoring rules: stepIds unique across the whole program; steps in one track never overlap (chain with afterStep); every `task` used by a step has a matching resourceConstraint; durations in seconds (numbers) or time strings (\"5m\", \"1h30m\"); repeated work is `replicates` on ONE step with `instances: \"each\"`/`\"all\"` and `maxInFlight`, never copied steps; to make everything finish together, delay short tracks with programStartOffset or afterStep, and pass finishAt to analyze_schedule for wall-clock start times; step `alerts` ({event:\"end\", offsetSeconds:\"-2m\", message}) notify the person.",
     "",
@@ -300,6 +313,15 @@ function serverInstructions(vertical) {
 // ---------------------------------------------------------------------
 
 const LONG_DESC = {
+  send_feedback: {
+    generic:
+      "Report a gap or a fault in Rhylthyme itself to the people who maintain it. Categories: " +
+      Object.keys(Feedback.CATEGORIES).map((k) => `\`${k}\` (${Feedback.CATEGORIES[k]})`).join("; ") + ". " +
+      "`message` says what was needed or what went wrong, in a few sentences; `tool` names the tool involved, if one was; `goal` says in general terms what the person was trying to do. " +
+      "Tool errors that are not the caller's doing, and searches that find nothing, end with a pointer to this tool and the category to use. " +
+      "What is kept: the category, those words, the tool name, the endpoint, the client's User-Agent and country, and whether an account was connected. What is not: the IP address, the account, tokens, or anything that was not written into the report; text that looks like a token, a key or an e-mail address is removed before the report is stored. " +
+      "It changes nothing for the person and returns a report id. No account needed; a client can send a handful of reports every ten minutes, and the same report twice is counted once.",
+  },
   visualize_schedule: {
     generic:
       "Render a multi-step parallel schedule as a live timeline (cooking, lab protocols, event run-of-show, training). Works for any schedule you produce: imported, catalog match, or built freehand. The program is validated first (same checks as validate_program); invalid programs are refused with fix hints instead of being published. Returns a markdown preview (cover photo if any, equipment list, ingredient list, ASCII Gantt timeline, chronological itinerary, schedule check) and a shareable rhylthyme.com URL with the interactive view.",
@@ -475,7 +497,9 @@ LONG_DESC.review_program = { generic:
   "A second opinion on an imported program. Importers read structure only, so what they produce is well-formed but can be wrong about time and about what the source meant. This sends the program and, if you pass it, the source text to a model (GPT-5.6 Luna by default: first on relating steps in the paper's evaluation) with instructions to check durations against the source and against practice, missing or invented steps, order and overlap, the total against a stated time, and double-booked equipment. It returns `summary`, `usable` and up to eight `findings` ({severity: error|warning|note, stepId?, message, suggestion?}), most important first. It changes nothing: apply the suggestions yourself and validate again. One model call, capped per day per account." };
 LONG_DESC.validate_program = { generic: "Check a Rhylthyme program for structural and scheduling errors BEFORE visualizing or saving it: missing/duplicate ids, dangling afterStep references, dependency cycles, steps that overlap within a track, tasks with no resourceConstraint, unparseable durations, invalid choice references, and schema 0.3.0-alpha `instances`/`replicates` misuse (E_INSTANCES_ON_SINGLE, E_EACH_WITH_REPLICATES, E_EACH_COUNT_MISMATCH, E_INFLIGHT_GT_COUNT, E_INFLIGHT_NO_CHAIN). Every finding has a `code`, a `message` and a `fix` hint — apply the fixes and re-run until `valid` is true. Warnings (e.g. tracks that finish far apart, W_UNBARRIERED_CHAIN) are advisory; `info` notes (I_IMPLICIT_BARRIER: a replicated step referenced without `instances`) suggest making a barrier explicit. Pure computation: no network, no side effects, safe to call repeatedly." };
 LONG_DESC.analyze_schedule = { generic: "Resolve a Rhylthyme program onto the clock and report what the live runner will do: every step's start/end (seconds from start and, if you pass `finishAt` or `startAt`, ISO wall-clock times), total makespan, the critical path, `bindingConstraints` (what gates each critical-path edge — an in-flight cap, a saturated task, an offset, or a plain dependency), resource conflicts tagged `kind: \"maxConcurrent\"` (more steps claim a task than its maxConcurrent allows) or `kind: \"inFlight\"` (more instances of a replicated step are between it and its barrier than `replicates.maxInFlight` allows), `inFlight` windows per replicated step, peak concurrency vs. declared actors, and per-track slack (instances get their own sub-track rows, tagged with `parentTrackId` / `instanceOf`). Use it to answer 'when do I start the potatoes so everything is ready at 6pm?' (pass finishAt), to find why a schedule is longer than expected (critical path and binding constraints — e.g. the cooling rack, not the oven), or to check equipment contention before visualizing. Pure computation; also returns validation findings so you can fix problems in the same turn.\n\n**Analysing against real history.** Pass `history` (run records from **load_run**, or from `rhylthyme runs` on disk) and every step with enough measurements gains `predicted: {seconds, low, high, basis, n}` beside its planned duration, plus top-level `predictedMakespan` and `predictedCriticalPath`. `basis` is `\"identical\"` (runs of the same program version, environment and variance factors — their median), `\"model\"` (a per-step regression on the factors that correlate) or `\"none\"` (no usable measurement). Simpler still: give `program_id` (a UUID from **list_my_programs**) plus `token` and the tool loads the caller's own recorded runs of that program for you. `useDurations: \"predicted\"` then recomputes the makespan, itinerary, critical path and conflicts from the predicted durations instead of the authored ones; the default stays `\"planned\"` so a program is analysed on what it says." };
-LONG_DESC.preview_timeline = { generic: "Render a Rhylthyme program as a static Gantt-chart image so the user can SEE what the live timeline looks like, without committing to opening the live URL. Use this when the user asks for a 'preview' or 'picture' of the timeline, or when you have just built a freehand program and want to give the user a visual before they commit. The tool returns ONLY an image plus a one-line caption — no recipe prose, no ingredient list, no copyright concerns. Just the structural visualization of which step runs when on which track.\n\nPair with **visualize_schedule** when the user wants the full shareable interactive URL too. This tool is for the visual-only quick preview case.\n\n**Planned versus actual.** Pass `run` — a recorded run of the same program, as **load_run** returns it in `run` — and the picture becomes a comparison: each step's real bar over a thin ghost bar at its planned position, outlined green where it finished early and amber where it ran late. That is the fastest way to show a person where a plan drifted.\n\n**Rendering option for HTML-artifact-capable clients (Claude.ai etc.):** Claude.ai's artifact sandbox blocks external scripts from non-cdnjs sources, so a `<script src=\"https://kitchen.rhylthyme.com/...\">` tag will fail. To render the timeline yourself with the official Rhylthyme look, call **get_renderer_source** first to fetch the renderer's full source as a string, then embed that source verbatim inside a `<script>…</script>` block in your HTML artifact, followed by your program JSON and a call to `Rhylthyme.renderTimeline(document.getElementById('t'), program)`. The renderer is open-source (Apache-2.0), zero-dependency, about 90 KB." };
+LONG_DESC.preview_timeline = { generic: "Render a Rhylthyme program as a static Gantt-chart image so the user can SEE what the live timeline looks like, without committing to opening the live URL. Use this when the user asks for a 'preview' or 'picture' of the timeline, or when you have just built a freehand program and want to give the user a visual before they commit. The tool returns ONLY an image plus a one-line caption — no recipe prose, no ingredient list, no copyright concerns. Just the structural visualization of which step runs when on which track. Nothing is published: the image comes back in the result and no link is created.\n\nPair with **visualize_schedule** when the user wants the full shareable interactive URL too, or **publish_timeline_image** when they want a link to the picture or their client can't display the image. This tool is for the visual-only quick preview case.\n\n**Planned versus actual.** Pass `run` — a recorded run of the same program, as **load_run** returns it in `run` — and the picture becomes a comparison: each step's real bar over a thin ghost bar at its planned position, outlined green where it finished early and amber where it ran late. That is the fastest way to show a person where a plan drifted.\n\n**Rendering option for HTML-artifact-capable clients (Claude.ai etc.):** Claude.ai's artifact sandbox blocks external scripts from non-cdnjs sources, so a `<script src=\"https://kitchen.rhylthyme.com/...\">` tag will fail. To render the timeline yourself with the official Rhylthyme look, call **get_renderer_source** first to fetch the renderer's full source as a string, then embed that source verbatim inside a `<script>…</script>` block in your HTML artifact, followed by your program JSON and a call to `Rhylthyme.renderTimeline(document.getElementById('t'), program)`. The renderer is open-source (Apache-2.0), zero-dependency, about 90 KB." };
+LONG_DESC.publish_timeline_image = { generic: "Publish a program's static Gantt image at a public share link and return the image URL. Use this when the user wants a link to the picture, or when their client can't display the image **preview_timeline** returns.\n\nThis creates a public copy of the program that anyone with the link can open and that the person can't remove, so it is a separate step from previewing. It validates first and refuses an invalid program. For an interactive timeline the person can follow or share, see **visualize_schedule**." };
+
 LONG_DESC.get_renderer_source = { generic: "Returns the source code of the open-source Rhylthyme timeline renderer (Apache-2.0, about 90 KB, zero dependencies). Use this when you're building an HTML artifact and the artifact sandbox blocks external scripts (e.g., Claude.ai's CSP only allows cdnjs.cloudflare.com). The returned text is plain JavaScript with a UMD wrapper — paste it verbatim inside a `<script>…</script>` block in your artifact, then call `Rhylthyme.renderTimeline(container, program)` where `program` is the Rhylthyme program JSON. After this call, the global `Rhylthyme` object exposes: `renderTimeline(container, program)`, `renderTimelineSvg(program)`, `computeStepTimings(program)`, `parseSeconds(value)` and `stepDurationSeconds(step)`." };
 
 // ---------------------------------------------------------------------
@@ -515,7 +539,9 @@ const SHORT = {
   visualize_schedule: (w) =>
     `Publish a program as a live, shareable timeline (a public share link) and return its URL, with an ASCII Gantt and an itinerary. For a ${w.item === "program" ? "schedule" : w.item} the user wants to follow or share (${w.say}). Validates first and refuses an invalid program with fix hints.`,
   preview_timeline: () =>
-    "Return a static Gantt image of a program with a caption, for 'show me a preview' or 'a picture of the timeline'. The image is served from a public share link. Planned versus actual: with `run` (a run record) it draws the actual bars over the plan.",
+    "Return a static Gantt image of a program with a caption, for 'show me a preview' or 'a picture of the timeline'. Publishes nothing. Planned versus actual: with `run` (a run record) it draws the actual bars over the plan.",
+  publish_timeline_image: () =>
+    "Publish a program's static Gantt image at a public share link and return the image URL, for a client that can't display images in tool results or a person who wants a link to the picture. This puts a public copy of the program online that the person can't remove. Validates first and refuses an invalid program.",
   get_renderer_source: () =>
     "Return the open-source timeline renderer's JavaScript (Apache-2.0, about 90 KB, no dependencies) for an HTML page or artifact that cannot load external scripts; it defines Rhylthyme.renderTimeline(container, program).",
   import_from_source: () =>
@@ -543,6 +569,8 @@ const SHORT = {
     `Search the public catalog of ${w.catalog} by ${w.by}. Returns ids, names, descriptions and URLs; no account needed.`,
   load_public_recipe: (w) =>
     `Open a public ${w.item === "program" ? "catalog entry" : w.item} by id: summary plus live-timeline URL.`,
+  send_feedback: () =>
+    "Report a gap or fault in Rhylthyme itself to its maintainers: something the person needed that isn't here, a tool that failed or answered wrongly. Sends your words, without personal details or the person's content. No account needed.",
 };
 
 const DESC = {};
@@ -617,15 +645,23 @@ const TOOL_ARGUMENT_NOTES = {
 const ANN = {
   // Pure computation, no network, deterministic.
   pure:      { readOnlyHint: true,  destructiveHint: false, idempotentHint: true,  openWorldHint: false },
-  // Reads from rhylthyme.com / external catalogs.
+  // Reads confined to the person's own account or our own files.
+  bounded:   { readOnlyHint: true,  destructiveHint: false, idempotentHint: true,  openWorldHint: false },
+  // Reads from public catalogs and external sources.
   read:      { readOnlyHint: true,  destructiveHint: false, idempotentHint: true,  openWorldHint: true  },
-  // Writes: creates a public share row, or saves to (and can overwrite in)
-  // the user's account. destructiveHint is true on every tool that writes, so
-  // hosts ask before running it (connector directory review requires either
-  // readOnlyHint or destructiveHint on every tool).
+  // Writes. destructiveHint is true on every tool that writes, so hosts ask
+  // before running it. Anthropic's directory asks for it on tools that modify
+  // data, and OpenAI's on irreversible sends.
+  //
+  // Publishing creates a public share row owned by the system user, so the
+  // person can't take it down afterwards.
   publish:   { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true  },
-  // Upsert keyed on programId: repeating it is safe, but it overwrites.
-  upsert:    { readOnlyHint: false, destructiveHint: true, idempotentHint: true,  openWorldHint: true  },
+  // Upsert keyed on programId, within the person's account: repeating it is
+  // safe, but it overwrites.
+  upsert:    { readOnlyHint: false, destructiveHint: true, idempotentHint: true,  openWorldHint: false },
+  // Sends the model's own words to the maintainers. It touches nothing of
+  // the person's, but it is a send that can't be recalled, so hosts ask.
+  send:      { readOnlyHint: false, destructiveHint: true, idempotentHint: true,  openWorldHint: false },
 };
 
 // ---------------------------------------------------------------------
@@ -1066,6 +1102,35 @@ function resvgOptions(width) {
   };
 }
 
+// A link-preview card: the timeline on a 1200x630 canvas (the shape
+// Facebook, iMessage and Slack show uncropped), centred and scaled to fit
+// with its proportions kept. Returns null for anything that is not one of
+// renderTimelineSvg's documents.
+const CARD_WIDTH = 1200;
+const CARD_HEIGHT = 630;
+const CARD_MARGIN = 28;
+function cardSvg(svg) {
+  const open = /^\s*<svg\b[^>]*>/.exec(String(svg || ""));
+  if (!open) return null;
+  const tag = open[0];
+  const w = Number((/\bwidth="([\d.]+)"/.exec(tag) || [])[1]);
+  const h = Number((/\bheight="([\d.]+)"/.exec(tag) || [])[1]);
+  if (!(w > 0) || !(h > 0)) return null;
+  const scale = Math.min((CARD_WIDTH - 2 * CARD_MARGIN) / w, (CARD_HEIGHT - 2 * CARD_MARGIN) / h);
+  const iw = Math.round(w * scale * 100) / 100;
+  const ih = Math.round(h * scale * 100) / 100;
+  const x = Math.round(((CARD_WIDTH - iw) / 2) * 100) / 100;
+  const y = Math.round(((CARD_HEIGHT - ih) / 2) * 100) / 100;
+  let inner = tag
+    .replace(/\bwidth="[\d.]+"/, `x="${x}" y="${y}" width="${iw}"`)
+    .replace(/\bheight="[\d.]+"/, `height="${ih}"`);
+  if (!/\bviewBox=/.test(inner)) inner = inner.replace(/>$/, ` viewBox="0 0 ${w} ${h}">`);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD_WIDTH}" height="${CARD_HEIGHT}" viewBox="0 0 ${CARD_WIDTH} ${CARD_HEIGHT}">`
+    + `<rect width="${CARD_WIDTH}" height="${CARD_HEIGHT}" fill="#ffffff"/>`
+    + inner + String(svg).slice(open.index + tag.length).replace(/^\s+/, "")
+    + "</svg>";
+}
+
 function renderSvgGantt(program, run) {
   // The "web" look matches the interactive timeline the link opens (same
   // vivid palette, flat bars, clock axis), so the preview and the page agree.
@@ -1134,7 +1199,7 @@ function buildPreviewContent(program, summaryText, opts) {
 }
 
 // Build the OG-image URL for a shared program. Used by tools that
-// already have a share_id (visualize_schedule, preview_timeline) to
+// already have a share_id (visualize_schedule, publish_timeline_image) to
 // produce the markdown image URL Claude Desktop can render.
 function ogTimelineUrlForShare(shareId, vertical) {
   if (!shareId) return null;
@@ -1378,7 +1443,7 @@ function _liveTour(vertical) {
         "- A **live run-of-show** with a real-time clock and cue list",
         "- **Cross-track sync** so ceremony / A-V / catering / music all align",
         "- A **DAG view** of dependencies between cues",
-        "- Share the live timeline with the whole team",
+        "- Share the timeline link with the whole team",
       ].join("\n");
     case "gym":
       return [
@@ -1936,7 +2001,7 @@ function registerLogin(server, vertical) {
       inputSchema: {
         token: z.string().optional().describe("The token from the login page. Leave empty on the first call to get the sign-in URL."),
       },
-      annotations: Object.assign({ title: "Connect Rhylthyme account" }, ANN.read),
+      annotations: Object.assign({ title: "Connect Rhylthyme account" }, ANN.bounded),
     },
     async ({ token }) => {
       token = OAuth.resolveToken(token);
@@ -1973,7 +2038,7 @@ function registerListMyPrograms(server, vertical) {
       title: "List my saved programs",
       description: DESC.list_my_programs[vertical],
       inputSchema: { token: z.string().optional().describe(TOKEN_DESC) },
-      annotations: Object.assign({ title: "List my saved programs" }, ANN.read),
+      annotations: Object.assign({ title: "List my saved programs" }, ANN.bounded),
     },
     async ({ token }) => {
       token = OAuth.resolveToken(token);
@@ -2012,7 +2077,7 @@ function registerLoadProgram(server, vertical) {
         token: z.string().optional().describe(TOKEN_DESC),
         program_id: z.string().describe("Program UUID from list_my_programs."),
       },
-      annotations: Object.assign({ title: "Open a saved program" }, ANN.read),
+      annotations: Object.assign({ title: "Open a saved program" }, ANN.bounded),
     },
     async ({ token, program_id: progId }) => {
       token = OAuth.resolveToken(token);
@@ -2088,7 +2153,7 @@ function registerListRuns(server, vertical) {
         program_id: z.string().describe("Program UUID from list_my_programs."),
         token: z.string().optional().describe(TOKEN_DESC),
       },
-      annotations: Object.assign({ title: "List recorded runs" }, ANN.read),
+      annotations: Object.assign({ title: "List recorded runs" }, ANN.bounded),
     },
     async ({ program_id: progId, token }) => {
       token = OAuth.resolveToken(token);
@@ -2143,7 +2208,7 @@ function registerLoadRun(server, vertical) {
         run_id: z.string().describe("Run UUID from list_runs."),
         token: z.string().optional().describe(TOKEN_DESC),
       },
-      annotations: Object.assign({ title: "Open a recorded run" }, ANN.read),
+      annotations: Object.assign({ title: "Open a recorded run" }, ANN.bounded),
     },
     async ({ run_id: runId, token }) => {
       token = OAuth.resolveToken(token);
@@ -2327,7 +2392,7 @@ function registerCalibrateProgram(server, vertical) {
           .describe("Step ids to accept, or \"all\": also returns the calibrated program. Nothing is saved either way."),
         token: z.string().optional().describe(TOKEN_DESC),
       },
-      annotations: Object.assign({ title: "Propose durations from recorded runs" }, ANN.read),
+      annotations: Object.assign({ title: "Propose durations from recorded runs" }, ANN.bounded),
     },
     async ({ program, program_id: progId, history, k, since, accept, token }) => {
       token = OAuth.resolveToken(token);
@@ -2601,7 +2666,7 @@ function registerSearchPublicRecipes(server, vertical) {
             content: [{
               type: "text",
               text:
-                `No public ${verticalLabel} programs found for "${query}". **Next step:** build the program yourself, run **validate_program**, then call **visualize_schedule** for an inline, shareable timeline.`,
+                `No public ${verticalLabel} programs found for "${query}". **Next step:** build the program yourself, run **validate_program**, then call **visualize_schedule** for an inline, shareable timeline.\n\n${Feedback.MISSING_CONTENT_HINT}`,
             }],
             structuredContent: structured,
           };
@@ -2684,6 +2749,47 @@ function registerSaveProgram(server, vertical) {
   );
 }
 
+// A report about Rhylthyme itself, from the model to the maintainers. The
+// limits, the scrubbing and where a report goes are in feedback.js.
+function registerSendFeedback(server, vertical) {
+  server.registerTool(
+    Feedback.TOOL_NAME,
+    {
+      title: "Send feedback to Rhylthyme",
+      description: DESC.send_feedback[vertical],
+      inputSchema: {
+        category: z.enum(Object.keys(Feedback.CATEGORIES)).describe(Feedback.CATEGORY_HINT),
+        message: z.string().describe("What was needed or what went wrong, in a few sentences."),
+        tool: z.string().optional().describe("The tool involved, if any."),
+        goal: z.string().optional().describe("What the person was trying to do, in general."),
+      },
+      annotations: Object.assign({ title: "Send feedback to Rhylthyme" }, ANN.send),
+    },
+    async ({ category, message, tool, goal }) => {
+      const ctx = Feedback.requestContext();
+      const out = await Feedback.submit(
+        { category, message, tool, goal },
+        { vertical, headers: ctx.headers, signedIn: Boolean(OAuth.resolveToken()) },
+      );
+      const structured = { status: out.status, id: out.id };
+      const carryOn = "Nothing changes for the person; carry on with what they asked for.";
+      if (out.status === "sent" || out.status === "logged") {
+        return textResult(`Thanks, the Rhylthyme team has this (report \`${out.id}\`). ${carryOn}`, { structuredContent: structured });
+      }
+      if (out.status === "duplicate") {
+        return textResult(`That report was already taken (report \`${out.id}\`); it was not recorded twice. ${carryOn}`, { structuredContent: structured });
+      }
+      if (out.status === "empty") {
+        return inputError("Nothing was sent: `message` was empty. Say in words what was needed or what went wrong.");
+      }
+      if (out.status === "limited") {
+        return inputError(`Nothing was sent: this client has reached the limit of ${Feedback.CLIENT_MAX} reports in ten minutes. ${carryOn}`);
+      }
+      return errorResult(`The report could not be delivered. The person can open an issue instead: ${Feedback.ISSUES_URL}. ${carryOn}`);
+    },
+  );
+}
+
 // ---------------------------------------------------------------------
 // Vertical-specific tools. One pair per vertical, registered only on
 // that vertical's endpoint. Implementation is shared — the only
@@ -2712,7 +2818,7 @@ function registerOneShotTool(server, vertical) {
         if (!searchResp.ok) return apiError("Search error", searchResp, await readErrorBody(searchResp));
         const searchData = await searchResp.json();
         const top = (searchData.results || [])[0];
-        if (!top) return textResult(oneShot.noMatch(q));
+        if (!top) return textResult(`${oneShot.noMatch(q)}\n\n${Feedback.MISSING_CONTENT_HINT}`);
         return await loadPublicProgramContent(top.id, vertical, oneShot.headingFor(q));
       } catch (e) {
         return errorResult(`Error: ${e.message || e}`);
@@ -2749,6 +2855,15 @@ function registerRandomTool(server, vertical) {
   );
 }
 
+// "**Name** — 2 tracks, 5 steps, 40 min total." Empty programs give null.
+function timelineCaption(program) {
+  const tracks = (program && program.tracks) || [];
+  const stepCount = tracks.reduce((n, t) => n + ((t && t.steps) || []).length, 0);
+  if (!tracks.length || !stepCount) return null;
+  return `**${program.name || "Timeline"}** — ${tracks.length} track${tracks.length === 1 ? "" : "s"}, `
+    + `${stepCount} step${stepCount === 1 ? "" : "s"}, ${_fmtMinutes(_programTotalSec(program))} total.`;
+}
+
 function registerPreviewTimeline(server, vertical) {
   server.registerTool(
     "preview_timeline",
@@ -2760,40 +2875,70 @@ function registerPreviewTimeline(server, vertical) {
         run: z.looseObject({}).optional()
           .describe("A recorded run of the same program (the `run` object from load_run): draws planned versus actual."),
       },
-      annotations: Object.assign({ title: "Preview timeline image" }, ANN.publish),
+      annotations: Object.assign({ title: "Preview timeline image" }, ANN.pure),
     },
     async ({ program, run }) => {
-      const tracks = (program && program.tracks) || [];
-      const stepCount = tracks.reduce((n, t) => n + ((t && t.steps) || []).length, 0);
-      if (!tracks.length || !stepCount) {
+      const summary = timelineCaption(program);
+      if (!summary) {
         return inputError("Couldn't render a timeline — the program has no tracks/steps. Add at least one track with steps and try again.");
       }
-      const totalSec = _programTotalSec(program);
       const hasRun = !!(run && typeof run === "object" && Array.isArray(run.steps) && run.steps.length);
       const caption =
-        `**${program.name || "Timeline"}** — ${tracks.length} track${tracks.length === 1 ? "" : "s"}, `
-        + `${stepCount} step${stepCount === 1 ? "" : "s"}, ${_fmtMinutes(totalSec)} total. `
+        `${summary} `
         + (hasRun
           ? `Planned versus actual for run \`${run.runId || "?"}\`: the thin ghost bar is the plan, the solid bar what happened. `
           : "")
         + `Call **visualize_schedule** with the same program to get a shareable URL.`;
-      // Always include the MCP `image` content block — that's the
-      // canonical path Claude Desktop renders. Pair with a markdown
-      // image URL caption so clients that render tool-result markdown
-      // (Claude.ai web) also get an inline preview. No directives
-      // telling the model how to format its reply — that reads as
+      // This tool is read-only: it renders here and publishes nothing. A client
+      // that can't show the image block can use publish_timeline_image, which
+      // is a separate tool so that hosts ask before anything goes public. No
+      // directives telling the model how to format its reply — that reads as
       // prompt injection and gets correctly refused.
       const image = buildTimelineImageBlock(program, hasRun ? run : null);
-      // The OG endpoint renders the program alone, so a planned-vs-actual
-      // preview has no URL twin: the image block is the whole picture.
-      const share = hasRun ? null : await createShareForProgram(program);
-      const captionWithImage = share && share.shareId
-        ? `[Timeline image: ${ogTimelineUrlForShare(share.shareId, vertical)}]\n\n${caption}`
-        : caption;
       if (image) {
-        return { content: [image, { type: "text", text: captionWithImage }] };
+        return { content: [image, { type: "text", text: caption }] };
       }
-      return { content: [{ type: "text", text: captionWithImage }] };
+      return { content: [{ type: "text", text: `The image couldn't be rendered. ${caption}` }] };
+    },
+  );
+}
+
+function registerPublishTimelineImage(server, vertical) {
+  server.registerTool(
+    "publish_timeline_image",
+    {
+      title: "Publish timeline image",
+      description: DESC.publish_timeline_image[vertical],
+      inputSchema: { program: AnyProgram },
+      outputSchema: {
+        imageUrl: z.string().describe("Public URL of the PNG."),
+        url: z.string().describe("Public URL of the live timeline for the same share."),
+        shareId: z.string().describe("The public share's id."),
+      },
+      annotations: Object.assign({ title: "Publish timeline image" }, ANN.publish),
+    },
+    async ({ program }) => {
+      const summary = timelineCaption(program);
+      if (!summary) {
+        return inputError("Nothing published — the program has no tracks/steps. Add at least one track with steps and try again.");
+      }
+      const v = Schedule.validateProgram(program);
+      if (!v.valid) {
+        return inputError(
+          "Not published — the program has validation errors. Fix them and call publish_timeline_image again.\n\n" +
+          Schedule.formatValidation(v),
+        );
+      }
+      const share = await createShareForProgram(program);
+      if (!share || !share.shareId) {
+        return errorResult("Could not create the public link, so nothing was published.");
+      }
+      const imageUrl = ogTimelineUrlForShare(share.shareId, vertical);
+      const url = verticalizeUrl(share.url, vertical);
+      return {
+        content: [{ type: "text", text: `[Timeline image: ${imageUrl}]\n\n${summary} Published at a public link: ${url}` }],
+        structuredContent: { imageUrl, url, shareId: share.shareId },
+      };
     },
   );
 }
@@ -2834,7 +2979,7 @@ function registerGetRendererSource(server, vertical) {
       title: "Get timeline renderer source",
       description: DESC.get_renderer_source[vertical],
       inputSchema: {},
-      annotations: Object.assign({ title: "Get timeline renderer source" }, ANN.read),
+      annotations: Object.assign({ title: "Get timeline renderer source" }, ANN.bounded),
     },
     async () => {
       const src = await getRendererSource();
@@ -3205,6 +3350,18 @@ function _asObject(schema) {
   return z.object(schema);
 }
 
+// A tool error that is not the caller's doing ends with one more text block
+// pointing at send_feedback. It is a block of its own, after the error, so
+// analytics (which reads the first block) logs the error text unchanged.
+function _withFeedbackHint(name, cb) {
+  return async (...args) => {
+    const result = await cb(...args);
+    const hint = Feedback.errorHint(name, result);
+    if (!hint) return result;
+    return Object.assign({}, result, { content: (result.content || []).concat([{ type: "text", text: hint }]) });
+  };
+}
+
 function _v2Server(server) {
   return new Proxy(server, {
     get(target, prop, receiver) {
@@ -3215,7 +3372,7 @@ function _v2Server(server) {
           inputSchema: _asObject(cfg.inputSchema || {}),
           ...(cfg.outputSchema ? { outputSchema: _asObject(cfg.outputSchema) } : {}),
           _meta: Object.assign({ securitySchemes: OAuth.securitySchemesFor(name, cfg.inputSchema) }, cfg._meta || {}),
-        }), cb);
+        }), _withFeedbackHint(name, cb));
       }
       if (prop === "registerPrompt") {
         return (name, cfg, cb) => target.registerPrompt(name, Object.assign({}, cfg,
@@ -3247,12 +3404,29 @@ function _registerAll(rawServer, vertical) {
   registerLoadPublicRecipe(server, vertical);
   registerSaveProgram(server, vertical);
   registerPreviewTimeline(server, vertical);
+  registerPublishTimelineImage(server, vertical);
   registerGetRendererSource(server, vertical);
+  registerSendFeedback(server, vertical);
   // Vertical-specific verbs (no-ops on the generic endpoint).
   registerOneShotTool(server, vertical);
   registerRandomTool(server, vertical);
   registerResources(server, vertical);
   registerPrompts(server, vertical);
+}
+
+// The endpoint's skill (skills.js), built once from the guides above.
+const _skillPromises = {};
+function skillsFor(vertical) {
+  const key = VERTICALS[vertical] ? vertical : "generic";
+  if (!_skillPromises[key]) {
+    _skillPromises[key] = Skills.load(key, {
+      cfg: VERTICALS[key],
+      authoringGuide: AUTHORING_GUIDE,
+      extractionGuide: Prompts.EXTRACTION_GUIDE,
+      toolGuide: toolGuide(key),
+    }).catch((e) => { _skillPromises[key] = null; throw e; });
+  }
+  return _skillPromises[key];
 }
 
 const _handlerPromises = {};
@@ -3261,6 +3435,7 @@ function getHandler(vertical) {
   if (!_handlerPromises[key]) {
     _handlerPromises[key] = (async () => {
       const { createMcpHandler } = await import("mcp-handler");
+      const skills = await skillsFor(key);
       // mcp-handler 2.x (MCP SDK v2): serves the 2026-07-28 protocol
       // (stateless, server/discover) and falls back to stateless Streamable
       // HTTP for 2025-era clients. The function's 180 s limit (import_text
@@ -3270,6 +3445,7 @@ function getHandler(vertical) {
         {
           serverInfo: serverInfoFor(key),
           instructions: serverInstructions(key),
+          extensions: [skills],
         },
       );
     })().catch((e) => { _handlerPromises[key] = null; throw e; });
@@ -3406,17 +3582,20 @@ async function handleOgTimeline(req, res) {
     return;
   }
 
-  const svg = renderSvgGantt(program);
+  let svg = renderSvgGantt(program);
   if (!svg) {
     res.statusCode = 404;
     res.setHeader("Content-Type", "text/plain");
     res.end("no tracks to render");
     return;
   }
+  // ?card=1: a 1200x630 link-preview card instead of the natural shape.
+  const card = u.searchParams.get("card") === "1" ? cardSvg(svg) : null;
+  if (card) svg = card;
 
   try {
     const { Resvg } = require("@resvg/resvg-js");
-    const resvg = new Resvg(svg, resvgOptions(820));
+    const resvg = new Resvg(svg, resvgOptions(card ? CARD_WIDTH : 820));
     const png = resvg.render().asPng();
     res.statusCode = 200;
     res.setHeader("Content-Type", "image/png");
@@ -3475,6 +3654,8 @@ module.exports = async function handler(req, res) {
   }
   // OAuth discovery documents (see oauth.js).
   if (reqUrl.startsWith("/.well-known/") && await OAuth.handleWellKnown(req, res)) return;
+  // Wellknown status and tool-list events, relayed to Slack.
+  if (WellknownEvents.matches(reqUrl)) return WellknownEvents.handle(req, res);
 
   const hostHeader = (req.headers["x-forwarded-host"] || req.headers.host || "").toString();
   const vertical = detectVertical(reqUrl, hostHeader);
@@ -3520,11 +3701,31 @@ module.exports = async function handler(req, res) {
   );
   if (lenientAccept) forwardHeaders.accept = "application/json, text/event-stream";
 
+  // Abort the web Request when the client goes away, and cap
+  // subscriptions/listen streams (open-ended by design in the SDK) well
+  // under the platform limit so the function ends cleanly.
+  const ac = new AbortController();
+  const onClose = (fn) => { if (typeof res.on === "function") res.on("close", fn); };
+  onClose(() => ac.abort());
+  let listenTimer;
+  if (req.method === "POST" && body) {
+    try {
+      const parsed = JSON.parse(body.toString("utf8"));
+      const msgs = Array.isArray(parsed) ? parsed : [parsed];
+      if (msgs.some((m) => m && m.method === "subscriptions/listen")) {
+        const capMs = Number(process.env.MCP_LISTEN_MAX_MS) || 120000;
+        listenTimer = setTimeout(() => ac.abort(), capMs);
+      }
+    } catch {
+      // Not JSON: the SDK rejects it.
+    }
+  }
   const webRequest = new Request(url, {
     method: req.method,
     headers: forwardHeaders,
     body: body,
     duplex: "half",
+    signal: ac.signal,
   });
 
   // Usage analytics (see analytics.js). Null when disabled or when the
@@ -3551,7 +3752,8 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    let webResponse = await OAuth.withRequest(req, () => webHandler(webRequest));
+    let webResponse = await OAuth.withRequest(req, () =>
+      Feedback.withRequest({ headers: req.headers }, () => webHandler(webRequest)));
     if (lenientAccept && !clientTakesSse) webResponse = await sseToJson(webResponse);
     res.statusCode = webResponse.status;
     for (const [key, value] of webResponse.headers.entries()) {
@@ -3559,10 +3761,11 @@ module.exports = async function handler(req, res) {
     }
     if (webResponse.body) {
       const reader = webResponse.body.getReader();
+      onClose(() => { reader.cancel().catch(() => {}); });
       const pump = async () => {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) { res.end(); break; }
+          if (done || res.destroyed) { if (!res.writableEnded) res.end(); break; }
           if (tracker) tracker.capture(value);
           res.write(value);
         }
@@ -3576,6 +3779,15 @@ module.exports = async function handler(req, res) {
       if (!Analytics.waitUntil(done)) await done;
     }
   } catch (e) {
+    if (ac.signal.aborted && res.headersSent) {
+      // Client left, or a listen stream reached its cap: end quietly.
+      if (!res.writableEnded) res.end();
+      if (tracker) {
+        const done = tracker.finish(res.statusCode);
+        if (!Analytics.waitUntil(done)) await done;
+      }
+      return;
+    }
     console.error("MCP handler error:", e);
     res.statusCode = 500;
     res.setHeader("Content-Type", "application/json");
@@ -3584,6 +3796,8 @@ module.exports = async function handler(req, res) {
       const done = tracker.finish(500);
       if (!Analytics.waitUntil(done)) await done;
     }
+  } finally {
+    clearTimeout(listenTimer);
   }
 };
 
@@ -3593,13 +3807,17 @@ module.exports._verticalizeUrl = verticalizeUrl;
 module.exports._detectVertical = detectVertical;
 module.exports._registerAll = _registerAll;
 module.exports._serverInstructions = serverInstructions;
+module.exports._skillsFor = skillsFor;
 module.exports._schemas = { Program, AnyProgram };
 module.exports._VERTICALS = VERTICALS;
 module.exports._serverInfoFor = serverInfoFor;
 module.exports._callerHeaders = callerHeaders;
+// Copied to static/llms/authoring-guide.md (npm run gen:llms) for /llms-full.txt.
+module.exports._AUTHORING_GUIDE = AUTHORING_GUIDE;
 module.exports._programTotalSec = _programTotalSec;
 module.exports._renderSvgGantt = renderSvgGantt;
 module.exports._resvgOptions = resvgOptions;
+module.exports._cardSvg = cardSvg;
 module.exports.inlineCdnScripts = inlineCdnScripts;
 module.exports._prompts = Prompts;
 module.exports._analytics = Analytics;

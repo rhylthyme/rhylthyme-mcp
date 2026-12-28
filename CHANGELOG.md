@@ -2,6 +2,11 @@
 
 ## Unreleased (2026-09-20)
 
+- `send_feedback`: the model reports a gap or a fault in Rhylthyme itself to the maintainers. Tool errors that are not the caller's doing, and searches that find nothing, point at it. No IP address, account or token is kept
+- A skill per endpoint over the MCP Skills extension (SEP-2640): `rhylthyme-schedule`, `rhylthyme-kitchen`, `rhylthyme-lab`, `rhylthyme-events`, `rhylthyme-gym`, built from the guides the server already serves
+- Server instructions say what the server does not do (taking down a published link, deleting a saved program, starting or recording a run, calendar export, finding the best possible schedule) and that catalog entries, imports and contributed runs are other people's text
+- `@modelcontextprotocol/server`, `@modelcontextprotocol/client` and `mcp-handler` 2.6.0 (from 2.1 / 2.2)
+- Caught up with the hosted server: Wellknown status events relayed to Slack (`wellknown-events.js`), the `subscriptions/listen` time limit, and the renderer's `look` colour override
 - **License changed from MIT to Apache-2.0**, matching the specification, the command-line tool, the examples and the timeline engine. Versions published before this date remain available under MIT
 - OAuth 2.1 resource server (Supabase Auth is the authorization server); account tools no longer need a pasted token in clients that can connect an account
 - `tools/list` cut from about 9,300 to about 3,600 model-facing tokens; long descriptions moved to the `rhylthyme://guide/tools` resource
