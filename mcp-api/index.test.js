@@ -169,6 +169,37 @@ test("analyze_schedule: an unschedulable program is the caller's input error; a 
   assert.equal(validated.structuredContent.errors.length, 0);
 });
 
+test("a program sent as a JSON string is parsed; a string that is not a JSON object is still refused", async () => {
+  const { client } = await connect("kitchen");
+  const text = JSON.stringify(GOOD);
+  const validated = await client.callTool({ name: "validate_program", arguments: { program: text } });
+  assert.equal(validated.isError, undefined);
+  assert.equal(validated.structuredContent.errors.length, 0);
+  const analyzed = await client.callTool({ name: "analyze_schedule", arguments: { program: `\n  ${text}\n` } });
+  assert.equal(analyzed.isError, undefined);
+  assert.equal(analyzed.structuredContent.makespanSeconds, 1800);
+  const preview = await client.callTool({ name: "preview_timeline", arguments: { program: text } });
+  assert.equal(preview.isError, undefined);
+  const wrapped = await client.callTool({ name: "analyze_schedule", arguments: { program: JSON.stringify({ program: GOOD }) } });
+  assert.equal(wrapped.structuredContent.makespanSeconds, 1800);
+  for (const junk of ["not json", "{broken", "[1, 2]", '"text"', ""]) {
+    const res = await client.callTool({ name: "validate_program", arguments: { program: junk } });
+    assert.equal(res.isError, true, junk);
+    assert.match(res.content[0].text, /expected object/, junk);
+  }
+});
+
+test("tools/list still advertises program as an object", async () => {
+  const { client } = await connect("kitchen");
+  const { tools } = await client.listTools();
+  const withProgram = tools.filter((t) => t.inputSchema.properties && t.inputSchema.properties.program);
+  assert.ok(withProgram.length >= 8);
+  for (const t of withProgram) {
+    assert.equal(t.inputSchema.properties.program.type, "object", t.name);
+    assert.ok(t.inputSchema.properties.program.description, t.name);
+  }
+});
+
 test("analyze_schedule reports in-flight windows, conflict kinds and binding constraints", async () => {
   // PRD §7's kitchen: three trays, one oven, a rack that holds two.
   const COOKIES = {

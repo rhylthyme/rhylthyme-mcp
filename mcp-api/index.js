@@ -771,7 +771,22 @@ const Program = z.looseObject({
 
 // Loose program for read-only analysis tools: accept anything object-
 // shaped so the validator (not zod) produces the actionable errors.
-const AnyProgram = z.looseObject({}).describe("Program JSON; shape under validate_program.");
+// Some clients send the program as a JSON string rather than an object. Parse
+// it before zod sees it; anything that isn't a JSON object is left alone so the
+// usual "expected object" error still comes back.
+function parseProgramString(value) {
+  if (typeof value !== "string") return value;
+  const text = value.trim();
+  if (!text.startsWith("{")) return value;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : value;
+  } catch {
+    return value;
+  }
+}
+const programInput = (description) => z.preprocess(parseProgramString, z.looseObject({})).describe(description);
+const AnyProgram = programInput("Program JSON; shape under validate_program.");
 // What the strict zod schema used to fill in before a program was published
 // or saved.
 // Clients (and directory scanners) sometimes nest the program one level
@@ -790,7 +805,7 @@ function withProgramDefaults(program) {
   return Object.assign({ schemaVersion: "0.1.0" }, program);
 }
 // The one place the shape is spelled out in tools/list.
-const ShapedProgram = z.looseObject({}).describe(PROGRAM_SHAPE);
+const ShapedProgram = programInput(PROGRAM_SHAPE);
 
 // Output schemas (kept permissive; the SDK validates structuredContent
 // against these on every call).
