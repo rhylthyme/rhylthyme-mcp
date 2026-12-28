@@ -1015,6 +1015,9 @@
     }
   };
 
+  var LOOK_COLOR_KEYS = ['background', 'rowFill', 'rowStroke', 'grid', 'axis', 'tickLabel',
+    'title', 'muted', 'trackLabel', 'legendText', 'arrow'];
+
   // No DOM to measure with, so text width is estimated from per-character
   // classes (Helvetica/Arial-like metrics). Good to a few percent, which
   // is what label fitting and legend layout need.
@@ -1147,6 +1150,24 @@
     var legend = opts.legend === true || !!(opts.legend && typeof opts.legend === 'object');
     var look = STYLES[opts.style] || STYLES.classic;
     var classic = !!look.classic;
+    // `look`: per-call colour overrides for a non-classic style (an
+    // embedding page's theme). Only the listed keys, and only #rgb/#rrggbb.
+    if (!classic && opts.look && typeof opts.look === 'object') {
+      var lookOver = null;
+      LOOK_COLOR_KEYS.forEach(function (k) {
+        var v = opts.look[k];
+        if (typeof v === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(v)) {
+          lookOver = lookOver || {};
+          lookOver[k] = v;
+        }
+      });
+      if (lookOver) {
+        var merged = {};
+        Object.keys(look).forEach(function (k) { merged[k] = look[k]; });
+        Object.keys(lookOver).forEach(function (k) { merged[k] = lookOver[k]; });
+        look = merged;
+      }
+    }
     var legendOpts = (opts.legend && typeof opts.legend === 'object') ? opts.legend : {};
     if (legendOpts.show === false || legendOpts.position === 'none') legend = false;
     // The classic one-line key is kept verbatim unless the caller asks for

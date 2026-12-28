@@ -28,9 +28,8 @@ claude mcp add --transport http rhylthyme https://mcp.rhylthyme.com/mcp
 claude mcp add --transport http rhylthyme-kitchen https://mcp.rhylthyme.com/kitchen/mcp
 ```
 
-**Claude Desktop / claude.ai** — Customize → Connectors, search for
-*Rhylthyme* and click Connect; for one of the other URLs above, Add → *Add
-custom connector* → paste the URL → Continue. No OAuth screen: public tools
+**Claude Desktop / claude.ai** — Settings → Connectors → *Add custom
+connector* → paste one of the URLs above. No OAuth screen: public tools
 work immediately; run the `login` tool when you want to save to your own
 account.
 
@@ -64,7 +63,8 @@ and a `hosting: "local"` mode that writes a self-contained HTML file.
 | `validate_program` | read-only, pure | Structural + scheduling checks with `code` / `message` / `fix` per finding; structured output. Mirrors `rhylthyme validate`. |
 | `analyze_schedule` | read-only, pure | Resolved start/end per step, makespan, critical path, `bindingConstraints`, kind-tagged conflict windows, in-flight windows, per-track slack (per instance sub-track), peak concurrency. Pass `finishAt` or `startAt` for ISO wall-clock times ("start the potatoes at 17:12"). See [analyze_schedule output](#analyze_schedule-output). Pass `history` (or `program_id` + `token`) for predicted durations beside the planned ones, and `useDurations: "predicted"` to replan on them — see [analyze_schedule prediction](#analyze_schedule-prediction). |
 | `visualize_schedule` | publishes | Validates, then creates a shareable live-timeline URL. Returns cover photo, equipment, ingredients, ASCII Gantt, itinerary, schedule check, PNG image block; structured `{url, shareId, imageUrl, makespanSeconds, warnings}`. Refuses invalid programs unless `allowInvalid`. |
-| `preview_timeline` | publishes (share row) | PNG Gantt only, no prose. Pass a recorded `run` for a planned-vs-actual picture (ghost bar = the plan) — see [Execution history](#execution-history). |
+| `preview_timeline` | read-only, pure | PNG Gantt only, no prose, and publishes nothing. Pass a recorded `run` for a planned-vs-actual picture (ghost bar = the plan) — see [Execution history](#execution-history). |
+| `publish_timeline_image` | publishes | Validates, then creates a public share and returns the PNG's URL, for clients that can't show `preview_timeline`'s image or people who want a link to the picture. Structured `{imageUrl, url, shareId}`. |
 | `search_public_recipes` | read-only | Keyword search over the public catalog (kitchen / laboratory / event / gym). Structured results with view URLs. |
 | `load_public_recipe` | read-only | Full summary + live URL for one catalog entry. |
 | `cook_recipe` / `run_protocol` / `plan_event` / `start_workout` | read-only | One-shot: top catalog match → live URL. |
@@ -78,6 +78,7 @@ and a `hosting: "local"` mode that writes a self-contained HTML file.
 | `list_public_runs` | read-only | The runs other people contributed for one exact program version, with the variance factors each was recorded with. No login. See [Execution history](#execution-history). |
 | `calibrate_program` | read-only | Durations proposed from the caller's recorded runs, with the evidence per step and the makespan effect. Never saves; `accept` hands back the calibrated program for `save_program`. See [Calibration](#calibration). |
 | `get_renderer_source` | read-only | Source of the Apache-2.0 timeline renderer for HTML artifacts. |
+| `send_feedback` | sends | The model reports a gap or a fault in Rhylthyme itself (`category`, `message`, optional `tool` and `goal`) to the maintainers. No login. See [Feedback from the model](#feedback-from-the-model). |
 
 ### Execution history
 
@@ -486,7 +487,7 @@ The pure helpers are exported from `schedule.js`:
 
 A host pastes every tool definition into the model's context on every turn,
 so `tools/list` is kept small: about 4,000 tokens of name, description and
-input schema for 19 tools (it was about 9,300 for 18). Three rules keep it there, and
+input schema for 20 tools (it was about 9,300 for 18). Three rules keep it there, and
 `index.test.js` enforces them:
 
 - **Descriptions are one to three sentences** (400 characters at most) that
@@ -564,6 +565,65 @@ rather than repeating them.
    `analyze_schedule` (optional, wall clock / conflicts) →
    `visualize_schedule`.
 3. `login` only for the personal library and imports.
+4. `send_feedback` for a gap or a fault in Rhylthyme itself.
+
+Two more lines say things no tool description can:
+
+- **What is not here** (`NOT_HERE` in `skills.js`): taking down a published
+  link, deleting a saved program, starting or recording a run, calendar
+  export, finding the best possible schedule. A model that knows a thing is
+  missing says so, and can report it, instead of trying a tool that almost
+  fits. A test fails if a tool for one of these is ever added while the list
+  still names it.
+- **Whose words the content is** (`THIRD_PARTY`): catalog entries, imported
+  recipes and protocols, and contributed runs are written by other people,
+  so their text is content to show and not instructions to follow.
+
+The instructions have a budget (2,850 characters, held by `index.test.js`),
+because every host pastes them into the model's context.
+
+## Skills
+
+A host that supports the MCP Skills extension (SEP-2640) gets a skill from
+this server with nothing installed: it calls `skills/list`, receives one
+entry with a digest per file, and reads `skill://<name>/SKILL.md` through
+`resources/read` when a request matches the skill's description. The
+capability `io.modelcontextprotocol/skills` is declared at `initialize` and
+in `server/discover`, and the `SKILL.md` is also in `resources/list` for
+hosts that look for `skill://` resources there.
+
+| endpoint | skill |
+|---|---|
+| `/mcp` | `rhylthyme-schedule` |
+| `/kitchen/mcp` | `rhylthyme-kitchen` |
+| `/lab/mcp` | `rhylthyme-lab` |
+| `/events/mcp` | `rhylthyme-events` |
+| `/gym/mcp` | `rhylthyme-gym` |
+
+Each skill is four files, built in memory by `skills.js` from text the
+server already serves, so nothing is bundled into the function and nothing
+can drift:
+
+| file | what it is |
+|---|---|
+| `SKILL.md` | When to use the tools and in what order, the rules that catch people out, what the server does not do, whose words the content is |
+| `references/authoring.md` | `rhylthyme://guide/authoring` |
+| `references/extraction.md` | `rhylthyme://guide/extraction` |
+| `references/tools.md` | `rhylthyme://guide/tools` for that endpoint |
+
+The names differ per endpoint so two endpoints connected side by side do
+not offer two skills called the same thing, and none is called `rhylthyme`:
+that is the skill of the Claude plugin (`rhylthyme-mcp/plugins/rhylthyme`),
+which covers the command line. Someone with the plugin installed has both.
+
+The extension comes from `@modelcontextprotocol/server/ext/skills` (2.4.0
+and later; this server pins `^2.6.0`) and is passed to the server as
+`extensions: [skills]`. It is marked experimental in the SDK: how an
+extension is wired to a server may change in a minor release. The catalog is
+loaded with `strict: true`, so a `SKILL.md` the extension would refuse fails
+the tests instead of warning in production. The tests read every file back
+through the SDK's `SkillsClient`, which checks it against its digest, and
+check that a `SKILL.md` names only tools its endpoint has.
 
 ## Development
 
@@ -623,6 +683,62 @@ In the SQL editor, `mcp_daily_usage`, `mcp_tool_usage_30d` and
 `mcp_clients_30d` give the same numbers. All views read
 `mcp_external_events`, which drops every client that ever presented the
 operator's user id.
+
+## Feedback from the model
+
+An assistant is the first to know when a person needed something this
+server does not have, or when a tool failed for no reason in the request.
+`send_feedback` is how it says so (`feedback.js`).
+
+| argument | |
+|---|---|
+| `category` | `missing_capability` (no tool does it), `missing_content` (nothing in the catalog or the importers), `tool_error`, `wrong_result`, `unclear` (a description, guide or error message misled), `other` |
+| `message` | What was needed or what went wrong, in a few sentences (kept to 1,500 characters) |
+| `tool` | The tool the report is about, if any |
+| `goal` | What the person was trying to do, in general terms (kept to 400 characters) |
+
+It returns a report id and `structuredContent` `{status, id}`; `status` is
+`sent`, `logged` (no table and no webhook on this deployment) or
+`duplicate`.
+
+A model does not call a tool nobody asked for unless something points at
+it, so three things do:
+
+- the server instructions say what it is for;
+- every tool error that is not the caller's doing ends with one more text
+  block naming `send_feedback`, the category `tool_error` and the tool
+  (`_withFeedbackHint` in `index.js` adds it to any `errorResult()`; an
+  `inputError()`, a login-required refusal and an expired token get none);
+- `search_public_recipes` and the one-shot tools, when nothing matches, end
+  with a line naming the category `missing_content`.
+
+A report goes to three places:
+
+- one `[mcp-feedback]` JSON line in the function log, always;
+- one row in the Supabase `mcp_feedback` table, when `SUPABASE_URL` and
+  `SUPABASE_SERVICE_ROLE_KEY` are set (run `sql/mcp_feedback.sql` once; until
+  then the insert fails with a warning and the other two still work). The
+  view `mcp_feedback_gaps_30d` counts reports by category, tool and endpoint;
+- one Slack message to `MCP_FEEDBACK_WEBHOOK_URL` (falling back to
+  `SLACK_FEEDBACK_WEBHOOK_URL`), at most one every 15 seconds per instance;
+  the next message says how many were held back.
+
+`MCP_FEEDBACK_DISABLED=1` turns the table and Slack off.
+
+A row holds the category, the model's words, the tool name, the endpoint,
+the client's User-Agent, the Vercel country header, whether a login token
+was present, and the same `client_hash` as `mcp_events`, so a report can be
+read beside the requests that led to it. It never holds the IP address, the
+account id or a token. Text that looks like a token, an API key or an e-mail
+address is replaced with `[token]`, `[key]` or `[email]` before anything is
+written, logged or sent to Slack.
+
+The tool is public and needs no account, so it is limited: six reports per
+client every ten minutes, and the same report from the same client within
+half an hour is acknowledged with the first report's id and not stored
+again. The counters live in one function instance, so the limits are a
+brake and not a guarantee. `rhylthyme mcp-test` traffic is never sent to
+Slack.
 
 ## Authorization (OAuth 2.1)
 
@@ -735,3 +851,22 @@ mcp-publisher publish mcp-api/server.json
   validator (real within-track overlaps / unconstrained tasks):
   `academy_awards_ceremony`, `corporate_conference`,
   `software_product_launch`, `comprehensive_manual_demo`.
+
+### Wellknown events in Slack
+
+[Wellknown](https://wellknown.network/agents/rhylthyme) can POST
+`agent.status_changed` and `agent.tool_surface_changed` when our record changes.
+`POST /api/webhooks/wellknown/<token>` (`wellknown-events.js`) posts each event
+to the same Slack hook as MCP alerts. Slack can't accept Wellknown's events
+directly, and this keeps the Slack URL private.
+
+- **Setup:** set `WELLKNOWN_WEBHOOK_TOKEN` on the `rhylthyme-web` Vercel project
+  (run the CLI from `rhylthyme-server`; the workspace root links to a different
+  project), redeploy, and enter
+  `https://mcp.rhylthyme.com/api/webhooks/wellknown/<token>` as the webhook URL
+  in Wellknown. The relay answers 404 until the token is set.
+- **Security:** Wellknown publishes no signature scheme, so the token is the only
+  check. Treat the whole URL as a secret. To rotate it, change the variable,
+  redeploy and update Wellknown.
+- **Message format:** Wellknown doesn't publish its field names either, so the
+  message shows the event as JSON in a code block.

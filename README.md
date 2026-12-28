@@ -274,11 +274,23 @@ curl -s https://mcp.rhylthyme.com/mcp \
 | `login` | — | Returns the sign-in URL, then verifies a pasted token. |
 | `list_my_programs`, `load_program`, `save_program` | account | The user's own library; `save_program` validates first. |
 | `get_renderer_source` | read-only | Source of the Apache-2.0 timeline renderer, for HTML artifacts whose sandbox blocks external scripts. |
+| `send_feedback` | sends | The model reports a gap or a fault in Rhylthyme itself (`category`, `message`, optional `tool` and `goal`) to the maintainers. No login. No IP address, account or token is kept; see `mcp-api/README.md`. |
 
 Annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
 `openWorldHint`) are set on every tool; four tools also declare an
 `outputSchema` and return `structuredContent`. Failures set `isError`
 and say what to do next.
+
+## Skills
+
+A host that supports the MCP Skills extension (SEP-2640) gets a skill from
+the server by connecting, with nothing to install: `rhylthyme-schedule` on
+`/mcp`, and `rhylthyme-kitchen`, `rhylthyme-lab`, `rhylthyme-events` and
+`rhylthyme-gym` on the other endpoints. Each is a `SKILL.md` (which tool to
+use, in what order, and what the server does not do) with the authoring,
+extraction and tool guides as reference files. It is separate from the
+`rhylthyme` skill of the Claude plugin in `plugins/`, which covers the
+command line. Details are in `mcp-api/README.md`.
 
 ## Resources and prompt
 

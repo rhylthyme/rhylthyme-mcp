@@ -133,3 +133,50 @@ test("og timeline program path is unchanged", async () => {
     );
   });
 });
+
+// ?card=1: the same timeline on a 1200x630 canvas, the size link previews
+// (Facebook, iMessage, Slack) show uncropped.
+function pngSize(buf) {
+  // PNG: 8-byte signature, then IHDR with width and height as big-endian u32.
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+test("og timeline card is exactly 1200x630 whatever the plan's shape", async () => {
+  const tall = JSON.parse(JSON.stringify(PROGRAM));
+  for (let i = 0; i < 18; i++) {
+    tall.tracks.push({ trackId: "t" + i, name: "Dish " + i, steps: [
+      { stepId: "s" + i, name: "Cook " + i, task: "kettle", duration: { type: "fixed", seconds: 600 }, startTrigger: { type: "programStartOffset", offsetSeconds: i * 600 } },
+    ] });
+  }
+  tall.resourceConstraints[0].maxConcurrent = 20;
+  for (const program of [PROGRAM, tall]) {
+    await withFetch(() => jsonResponse(200, [{ program_json: program }]), async () => {
+      const res = await og("share=0123456789abcdef&card=1");
+      assert.equal(res.statusCode, 200, String(res.body));
+      assert.equal(res.headers["content-type"], "image/png");
+      assert.deepEqual(pngSize(Buffer.from(res.body)), { width: 1200, height: 630 });
+    });
+  }
+});
+
+test("og timeline without card keeps its natural shape", async () => {
+  await withFetch(() => jsonResponse(200, [{ program_json: PROGRAM }]), async () => {
+    const res = await og("share=0123456789abcdef");
+    const size = pngSize(Buffer.from(res.body));
+    assert.equal(size.width, 820);
+    assert.notEqual(size.height, 630);
+  });
+});
+
+test("the card wraps the timeline centred, without stretching it", () => {
+  const card = handler._cardSvg('<svg xmlns="http://www.w3.org/2000/svg" width="820" height="400" viewBox="0 0 820 400"><rect width="820" height="400"/></svg>');
+  assert.match(card, /^<svg [^>]*width="1200" height="630" viewBox="0 0 1200 630"/);
+  const inner = /<svg [^>]*x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]*viewBox="0 0 820 400"/.exec(card.slice(10));
+  assert.ok(inner, card.slice(0, 400));
+  const [x, y, w, h] = inner.slice(1).map(Number);
+  assert.ok(Math.abs(w / h - 820 / 400) < 0.01, "same proportions");
+  assert.ok(w <= 1200 && h <= 630 && x >= 0 && y >= 0);
+  assert.ok(Math.abs((x + w / 2) - 600) < 1 && Math.abs((y + h / 2) - 315) < 1, "centred");
+  // Something that is not a timeline SVG is left alone.
+  assert.equal(handler._cardSvg("<p>no</p>"), null);
+});
